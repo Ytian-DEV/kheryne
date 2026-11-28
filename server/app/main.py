@@ -79,18 +79,23 @@ async def train_models(
     elif settings.supabase_service_key:
         bearer = settings.supabase_service_key
 
-    if not bearer:
+    has_local = bool(payload.local_dataset_dir and payload.local_dataset_dir.strip())
+    if not bearer and not has_local:
         raise HTTPException(
             status_code=401,
-            detail="Sign in as an Owner or Scientist so the server can read verified samples from Supabase.",
+            detail="Sign in as an Owner or Scientist (or provide a local dataset folder) to train models.",
         )
 
     try:
-        samples = await run_in_threadpool(
-            fetch_supabase_verified_samples,
-            settings.supabase_url,
-            settings.supabase_publishable_key,
-            bearer,
+        samples = (
+            await run_in_threadpool(
+                fetch_supabase_verified_samples,
+                settings.supabase_url,
+                settings.supabase_publishable_key,
+                bearer,
+            )
+            if bearer
+            else []
         )
         return await run_in_threadpool(
             train_and_reload_from_samples,
@@ -98,6 +103,7 @@ async def train_models(
             payload.epochs_detector,
             payload.epochs_classifier,
             bearer,
+            payload.local_dataset_dir,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

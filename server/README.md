@@ -48,13 +48,24 @@ When those files exist, `app/engine.py` automatically runs `onnxruntime.Inferenc
 
 ## Run Locally
 
+```powershell
+.\server\start_server.ps1
+```
+
+Or manually:
 ```bash
 cd server
-python -m venv .venv
-.venv\Scripts\activate   # Windows PowerShell
-pip install -r requirements.txt
 uvicorn app.main:app --reload --port 7860
 ```
+
+## Training on 1,000+ Images Without Manual One-by-One Labeling
+
+Organize your dataset folder as `<DatasetRoot>/<GenusName>/*.jpg` (optional `<stem>.txt` YOLO boxes are automatically used; otherwise Kheryne auto-detects the worm silhouette on each slide):
+
+- **Option A — Train Directly from Disk (Fastest for 1,000+ images, zero upload wait):**
+  Open **Lab dataset → Dataset stats**, pick your `<DatasetRoot>` under **Local 1,000+ image folder**, and click **Train & Reload AI Model** (or run `python server/train_models.py --local-folder "D:\my_dataset"`).
+- **Option B — Bulk Upload to Supabase Cloud:**
+  Click **Bulk import folder** in **Lab dataset** (or run `python server/bulk_import_dataset.py --dir "D:\my_dataset" --token "<jwt>"`).
 
 ## Deploy Free to Hugging Face Spaces
 

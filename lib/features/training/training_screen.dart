@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
@@ -140,6 +141,11 @@ class _LabSampleComposerState extends ConsumerState<_LabSampleComposer> {
   final _notes = TextEditingController();
   bool _detecting = false;
   bool _submitting = false;
+  bool _bulkImporting = false;
+  bool _cancelBulk = false;
+  int _bulkDone = 0;
+  int _bulkTotal = 0;
+  String? _bulkCurrentGenus;
 
   @override
   void dispose() {
@@ -312,6 +318,178 @@ class _LabSampleComposerState extends ConsumerState<_LabSampleComposer> {
     if (picked != null) setState(() => _genus = picked);
   }
 
+  Future<void> _bulkImportFolder() async {
+    final dirPath = await getDirectoryPath(confirmButtonText: 'Import dataset folder');
+    if (dirPath == null || dirPath.trim().isEmpty) return;
+
+    final root = Directory(dirPath);
+    if (!await root.exists()) return;
+
+    const exts = {'.jpg', '.jpeg', '.png', '.webp', '.tif', '.tiff'};
+    final imageFiles = <File>[];
+    await for (final entity in root.list(recursive: true, followLinks: false)) {
+      if (entity is File) {
+        final dot = entity.path.lastIndexOf('.');
+        final ext = dot >= 0 ? entity.path.substring(dot).toLowerCase() : '';
+        if (exts.contains(ext)) imageFiles.add(entity);
+      }
+    }
+    imageFiles.sort((a, b) => a.path.compareTo(b.path));
+
+    if (imageFiles.isEmpty) {
+      if (mounted) showToast(context, 'No microscope images found in that folder.');
+      return;
+    }
+
+    setState(() {
+      _bulkImporting = true;
+      _cancelBulk = false;
+      _bulkDone = 0;
+      _bulkTotal = imageFiles.length;
+      _bulkCurrentGenus = null;
+    });
+
+    final allGenera = ref.read(referenceRepositoryProvider).allGenera;
+    final repo = ref.read(trainingRepositoryProvider);
+    final ml = ref.read(mlServerClientProvider);
+    final online = ref.read(onlineProvider);
+    var importedCount = 0;
+
+    try {
+      for (final imgFile in imageFiles) {
+        if (_cancelBulk || !mounted) break;
+        final name = imgFile.uri.pathSegments.isNotEmpty
+            ? imgFile.uri.pathSegments.last
+            : imgFile.path.split(Platform.pathSeparator).last;
+        final parentName = imgFile.parent.path != root.path
+            ? imgFile.parent.path.split(Platform.pathSeparator).last
+            : '';
+
+        final inferred = _inferGenusFromFileName(parentName, allGenera) ??
+            _inferGenusFromFileName(name, allGenera) ??
+            _genus;
+
+        if (mounted) {
+          setState(() => _bulkCurrentGenus = inferred);
+        }
+
+        final bytes = await imgFile.readAsBytes();
+        final annotations = <TrainingAnnotation>[];
+
+        // 1. Check if an adjacent YOLO label file (<stem>.txt) exists
+        final dot = imgFile.path.lastIndexOf('.');
+        final txtPath = dot >= 0 ? '${imgFile.path.substring(0, dot)}.txt' : '${imgFile.path}.txt';
+        final txtFile = File(txtPath);
+        if (await txtFile.exists()) {
+          final lines = await txtFile.readAsLines();
+          for (final ln in lines) {
+            final parts = ln.trim().split(RegExp(r'\s+'));
+            if (parts.length >= 5) {
+              final cls = int.tryParse(parts[0]) ?? 0;
+              final cx = double.tryParse(parts[1]) ?? 0.5;
+              final cy = double.tryParse(parts[2]) ?? 0.5;
+              final bw = double.tryParse(parts[3]) ?? 0.6;
+              final bh = double.tryParse(parts[4]) ?? 0.6;
+              annotations.add(
+                TrainingAnnotation(
+                  id: newUuid(),
+                  rect: Rect.fromLTRB(
+                    (cx - bw / 2).clamp(0.0, 0.98),
+                    (cy - bh / 2).clamp(0.0, 0.98),
+                    (cx + bw / 2).clamp(0.02, 1.0),
+                    (cy + bh / 2).clamp(0.02, 1.0),
+                  ),
+                  classLabel: cls == 0 ? 'nematode' : 'debris',
+                  genusLabel: cls == 0 ? inferred : null,
+                  confidence: 1.0,
+                  isGroundTruth: true,
+                ),
+              );
+            }
+          }
+        }
+
+        // 2. Otherwise auto-localize nematode box via ML server
+        if (annotations.isEmpty && online) {
+          final detRes = await ml.detect(imageBytes: bytes, fileName: name);
+          if (detRes != null && detRes.detections.isNotEmpty) {
+            annotations.add(
+              TrainingAnnotation(
+                id: newUuid(),
+                rect: detRes.detections.first.rect,
+                classLabel: 'nematode',
+                genusLabel: inferred,
+                confidence: 1.0,
+                isGroundTruth: true,
+              ),
+            );
+          }
+        }
+
+        if (annotations.isEmpty) {
+          annotations.add(
+            TrainingAnnotation(
+              id: newUuid(),
+              rect: const Rect.fromLTRB(0.14, 0.14, 0.86, 0.86),
+              classLabel: 'nematode',
+              genusLabel: inferred,
+              confidence: 1.0,
+              isGroundTruth: true,
+            ),
+          );
+        }
+
+        if (widget.isCurator) {
+          await repo.submitScientistLabSample(
+            imageBytes: bytes,
+            fileName: name,
+            verifiedGenus: inferred,
+            objective: _objective,
+            lifeStage: _lifeStage,
+            annotations: annotations,
+            notes: 'Bulk folder import',
+          );
+        } else {
+          await repo.submitUserDetectionSample(
+            specimen: Specimen(
+              id: newUuid(),
+              seed: 1,
+              fileName: name,
+              objective: _objective,
+              worms: const [],
+              capturedAt: DateTime.now(),
+            ),
+            detections: [
+              for (final a in annotations)
+                Detection(id: a.id, rect: a.rect, kind: BoxKind.confirmed, confidence: 1.0),
+            ],
+            imageBytes: bytes,
+          );
+        }
+
+        importedCount++;
+        if (mounted) {
+          setState(() => _bulkDone = importedCount);
+        }
+      }
+
+      ref.invalidate(trainingSummaryProvider);
+      ref.invalidate(reviewQueueSamplesProvider);
+      if (mounted) {
+        showToast(context, 'Bulk-imported $importedCount slide${importedCount == 1 ? '' : 's'} into Supabase!');
+      }
+    } catch (e) {
+      if (mounted) showToast(context, 'Bulk import stopped after $importedCount slides: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _bulkImporting = false;
+          _cancelBulk = false;
+        });
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final k = context.k;
@@ -334,6 +512,42 @@ class _LabSampleComposerState extends ConsumerState<_LabSampleComposer> {
             icon: KIcons.flask,
           ),
           const SizedBox(height: KSpace.s16),
+          if (_bulkImporting) ...[
+            KCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Wrap(
+                          spacing: KSpace.s8,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text('Bulk importing $_bulkDone / $_bulkTotal slides', style: t.headline),
+                            if (_bulkCurrentGenus != null) GenusName(_bulkCurrentGenus!, style: t.calloutStrong),
+                          ],
+                        ),
+                      ),
+                      KButton.secondary(
+                        label: 'Stop',
+                        icon: KIcons.close,
+                        size: KButtonSize.compact,
+                        onPressed: () => setState(() => _cancelBulk = true),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: KSpace.s12),
+                  LinearProgressIndicator(
+                    value: _bulkTotal > 0 ? _bulkDone / _bulkTotal : null,
+                    color: k.primary,
+                    backgroundColor: k.container,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: KSpace.s16),
+          ],
           if (_tempSpecimen == null)
             KCard(
               padding: const EdgeInsets.all(KSpace.s32),
@@ -341,14 +555,30 @@ class _LabSampleComposerState extends ConsumerState<_LabSampleComposer> {
                 children: [
                   Icon(KIcons.fileUp, size: 38, color: k.primary),
                   const SizedBox(height: KSpace.s12),
-                  Text('Select a microscope slide image', style: t.title2),
+                  Text('Select a slide or bulk-import a folder', style: t.title2),
                   const SizedBox(height: KSpace.s4),
-                  Text('JPEG, PNG, WebP or TIFF · Draw exact bounding boxes for YOLO & Classifier training', style: t.caption, textAlign: TextAlign.center),
+                  Text(
+                    'Single slide: draw exact nematode & negative debris boxes.\nBulk folder (100–1,000+ images): auto-detects genus from subfolder/filename and auto-boxes each worm.',
+                    style: t.caption,
+                    textAlign: TextAlign.center,
+                  ),
                   const SizedBox(height: KSpace.s20),
-                  KButton(
-                    label: 'Choose slide image',
-                    icon: KIcons.upload,
-                    onPressed: _pickSlide,
+                  Wrap(
+                    spacing: KSpace.s12,
+                    runSpacing: KSpace.s8,
+                    alignment: WrapAlignment.center,
+                    children: [
+                      KButton(
+                        label: 'Choose slide image',
+                        icon: KIcons.upload,
+                        onPressed: _bulkImporting ? null : _pickSlide,
+                      ),
+                      KButton.secondary(
+                        label: 'Bulk import folder',
+                        icon: KIcons.folder,
+                        onPressed: _bulkImporting ? null : _bulkImportFolder,
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -712,6 +942,14 @@ class _DatasetBalanceViewState extends ConsumerState<_DatasetBalanceView> {
   bool _training = false;
   MlTrainResult? _lastTrain;
   String? _trainError;
+  String? _localDatasetDir;
+
+  Future<void> _pickLocalTrainingFolder() async {
+    final dir = await getDirectoryPath(confirmButtonText: 'Use folder for training');
+    if (dir != null && dir.trim().isNotEmpty) {
+      setState(() => _localDatasetDir = dir.trim());
+    }
+  }
 
   Future<void> _runTraining() async {
     setState(() {
@@ -719,7 +957,9 @@ class _DatasetBalanceViewState extends ConsumerState<_DatasetBalanceView> {
       _trainError = null;
     });
     try {
-      final res = await ref.read(mlServerClientProvider).trainModels();
+      final res = await ref.read(mlServerClientProvider).trainModels(
+            localDatasetDir: _localDatasetDir,
+          );
       final now = ref.read(clockProvider)();
       ref.read(settingsProvider.notifier).update(
             (s) => s.copyWith(
@@ -806,9 +1046,9 @@ class _DatasetBalanceViewState extends ConsumerState<_DatasetBalanceView> {
                   if (_lastTrain != null) ...[
                     const SizedBox(height: KSpace.s12),
                     StatusBanner(
-                      title: 'Model v${_lastTrain!.modelVersion} trained & hot-reloaded',
+                      title: 'Model v${_lastTrain!.modelVersion} (${_lastTrain!.trainingBackend}) trained & hot-reloaded',
                       message:
-                          'Trained on ${_lastTrain!.sampleCount} verified slides (${_lastTrain!.cropCount} crops) · Validation accuracy: ${(_lastTrain!.valAccuracy * 100).toStringAsFixed(1)}%',
+                          'Trained on ${_lastTrain!.sampleCount} slides (${_lastTrain!.cropCount} crops) · Validation accuracy: ${(_lastTrain!.valAccuracy * 100).toStringAsFixed(1)}%',
                       tone: BannerTone.success,
                     ),
                   ],
@@ -822,14 +1062,35 @@ class _DatasetBalanceViewState extends ConsumerState<_DatasetBalanceView> {
                   ],
                   if (isCurator) ...[
                     const SizedBox(height: KSpace.s16),
+                    KListSection(
+                      children: [
+                        KListRow(
+                          title: 'Local 1,000+ image folder (optional)',
+                          subtitle: _localDatasetDir ??
+                              'Pick a local <Folder>/<Genus>/*.jpg folder to train directly from disk without uploading 1-by-1',
+                          leading: KIcons.folder,
+                          trailing: _localDatasetDir != null
+                              ? KIconButton(
+                                  icon: KIcons.close,
+                                  label: 'Clear folder',
+                                  onPressed: () => setState(() => _localDatasetDir = null),
+                                )
+                              : null,
+                          onTap: _training ? null : _pickLocalTrainingFolder,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: KSpace.s12),
                     KButton(
                       label: _training
                           ? 'Training YOLOv8 + Genus Classifier…'
-                          : 'Train & Reload AI Model (${summary.totalVerified} verified slides)',
+                          : 'Train & Reload AI Model (${summary.totalVerified} cloud slides${_localDatasetDir != null ? ' + local folder' : ''})',
                       icon: KIcons.cpu,
                       expand: true,
                       loading: _training,
-                      onPressed: (_training || summary.totalVerified == 0) ? null : _runTraining,
+                      onPressed: (_training || (summary.totalVerified == 0 && _localDatasetDir == null))
+                          ? null
+                          : _runTraining,
                     ),
                   ],
                 ],
