@@ -150,7 +150,8 @@ void main() {
 
   testWidgets('lab dataset & review queue switches between curation, review queue, and stats', (tester) async {
     await pumpApp(tester, '/tools/training');
-    expect(find.text('Select a microscope slide image'), findsOneWidget);
+    expect(find.text('Select a slide or bulk-import a folder'), findsOneWidget);
+    expect(find.text('Bulk import folder'), findsOneWidget);
 
     await tester.tap(find.text('My submissions'));
     await settle(tester);

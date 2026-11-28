@@ -30,7 +30,7 @@ _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 
 
 
 class KheryneMLEngine:
-    """Pluggable OpenCV + ONNX Runtime engine supporting both Morphological-ONNX and CNN/YOLO-ONNX weights."""
+    """Pluggable OpenCV + ONNX Runtime engine supporting Deep YOLOv8 + MobileNetV3 and Morphological-ONNX weights."""
 
     def __init__(self) -> None:
         self.detector_session = None
@@ -47,18 +47,13 @@ class KheryneMLEngine:
         self.sample_count = 0
         self.active_version = settings.model_version
 
-        # Resolve paths relative to server root if cwd differs
         server_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         if self.detector_session is None:
             self.detector_session = self._load_session(os.path.join(server_root, settings.detector_model_path))
         if self.classifier_session is None:
             self.classifier_session = self._load_session(os.path.join(server_root, settings.classifier_model_path))
 
-        meta_candidates = [
-            settings.model_meta_path,
-            os.path.join(server_root, settings.model_meta_path),
-        ]
-        for mp in meta_candidates:
+        for mp in (settings.model_meta_path, os.path.join(server_root, settings.model_meta_path)):
             if os.path.isfile(mp):
                 try:
                     with open(mp, "r", encoding="utf-8") as fh:
@@ -84,7 +79,10 @@ class KheryneMLEngine:
 
     @property
     def detector_mode(self) -> str:
-        return "onnx" if self.detector_session is not None else "opencv-morphological"
+        if self.detector_session is None:
+            return "opencv-morphological"
+        inp_shape = self.detector_session.get_inputs()[0].shape
+        return "yolov8-onnx" if len(inp_shape) == 4 else "onnx"
 
     @property
     def classifier_mode(self) -> str:
@@ -122,19 +120,46 @@ class KheryneMLEngine:
 
     @staticmethod
     def _rect_aspect(bgr: np.ndarray, rect: Optional[NormRect]) -> float:
-        if rect is None:
-            h, w = bgr.shape[:2]
-            return float(max(w, h)) / float(max(min(w, h), 1))
         h, w = bgr.shape[:2]
+        if rect is None:
+            return float(max(w, h)) / float(max(min(w, h), 1))
         bw = max(1.0, (rect.right - rect.left) * w)
         bh = max(1.0, (rect.bottom - rect.top) * h)
         return float(max(bw, bh)) / float(max(min(bw, bh), 1.0))
 
+    @staticmethod
+    def _suppress_nested_detections(items: List[DetectionItem], contain_thresh: float = 0.62) -> List[DetectionItem]:
+        """Drops duplicate or smaller interior/nested boxes (e.g. inside a coiled Helicotylenchus)."""
+        if len(items) <= 1:
+            return items
+        ordered = sorted(
+            items,
+            key=lambda d: d.confidence * (((d.rect.right - d.rect.left) * (d.rect.bottom - d.rect.top)) ** 0.12),
+            reverse=True,
+        )
+        kept: List[DetectionItem] = []
+        for cand in ordered:
+            ca = max(1e-6, (cand.rect.right - cand.rect.left) * (cand.rect.bottom - cand.rect.top))
+            drop = False
+            for k in kept:
+                ka = max(1e-6, (k.rect.right - k.rect.left) * (k.rect.bottom - k.rect.top))
+                ix1 = max(cand.rect.left, k.rect.left)
+                iy1 = max(cand.rect.top, k.rect.top)
+                ix2 = min(cand.rect.right, k.rect.right)
+                iy2 = min(cand.rect.bottom, k.rect.bottom)
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                io_min = inter / min(ca, ka)
+                iou = inter / (ca + ka - inter + 1e-6)
+                if io_min >= contain_thresh or iou >= 0.40:
+                    drop = True
+                    break
+            if not drop:
+                kept.append(DetectionItem(id=f"ai-{len(kept)}", rect=cand.rect, kind=cand.kind, confidence=cand.confidence))
+        return kept
+
     def _score_detector_feature_batch(self, feats: np.ndarray) -> np.ndarray:
-        """Runs 2D feature batch (N, F) through morphological detector.onnx and returns P(nematode)."""
         inp_name = self.detector_session.get_inputs()[0].name
         outputs = self.detector_session.run(None, {inp_name: feats.astype(np.float32)})
-        # skl2onnx with zipmap=False returns [labels, probabilities (N, 2)]
         if len(outputs) >= 2 and isinstance(outputs[1], np.ndarray) and outputs[1].ndim == 2:
             probs = outputs[1]
             return probs[:, 1] if probs.shape[1] > 1 else probs[:, 0]
@@ -143,9 +168,11 @@ class KheryneMLEngine:
             return arr[:, 1]
         return arr.reshape(-1)
 
-    def _run_yolo_4d_detector(self, bgr: np.ndarray, conf_thresh: float = 0.25) -> List[DetectionItem]:
+    def _run_yolo_4d_detector(self, bgr: np.ndarray, conf_thresh: float = 0.28) -> List[DetectionItem]:
         inp_meta = self.detector_session.get_inputs()[0]
-        resized = cv2.resize(bgr, (640, 640))
+        raw_dim = inp_meta.shape[2] if len(inp_meta.shape) >= 4 else 448
+        img_sz = int(raw_dim) if isinstance(raw_dim, int) and raw_dim > 0 else 448
+        resized = cv2.resize(bgr, (img_sz, img_sz))
         blob = resized[:, :, ::-1].transpose(2, 0, 1).astype(np.float32) / 255.0
         raw_out = self.detector_session.run(None, {inp_meta.name: blob[None, ...]})[0]
         preds = np.squeeze(raw_out)
@@ -161,7 +188,8 @@ class KheryneMLEngine:
         nematode_scores = class_scores[:, 0]
         keep_mask = nematode_scores >= conf_thresh
         if class_scores.shape[1] > 1:
-            keep_mask = keep_mask & (nematode_scores >= np.max(class_scores[:, 1:], axis=1))
+            debris_scores = np.max(class_scores[:, 1:], axis=1)
+            keep_mask = keep_mask & (nematode_scores > debris_scores * 1.15)
 
         filtered_xywh = xywh[keep_mask]
         filtered_scores = nematode_scores[keep_mask]
@@ -170,18 +198,19 @@ class KheryneMLEngine:
 
         boxes_px = [[int(cx - bw / 2), int(cy - bh / 2), int(bw), int(bh)] for cx, cy, bw, bh in filtered_xywh]
         scores_list = [float(s) for s in filtered_scores]
-        indices = cv2.dnn.NMSBoxes(boxes_px, scores_list, conf_thresh, 0.45)
+        indices = cv2.dnn.NMSBoxes(boxes_px, scores_list, conf_thresh, 0.42)
         if len(indices) == 0:
             return []
 
-        results: List[DetectionItem] = []
-        for rank, idx in enumerate(np.array(indices).flatten()[:8]):
+        raw_items: List[DetectionItem] = []
+        scale_f = float(img_sz)
+        for rank, idx in enumerate(np.array(indices).flatten()[:10]):
             x, y, bw, bh = boxes_px[int(idx)]
-            x1 = max(0.0, min(0.99, x / 640.0))
-            y1 = max(0.0, min(0.99, y / 640.0))
-            x2 = max(x1 + 0.01, min(1.0, (x + bw) / 640.0))
-            y2 = max(y1 + 0.01, min(1.0, (y + bh) / 640.0))
-            results.append(
+            x1 = max(0.0, min(0.99, x / scale_f))
+            y1 = max(0.0, min(0.99, y / scale_f))
+            x2 = max(x1 + 0.01, min(1.0, (x + bw) / scale_f))
+            y2 = max(y1 + 0.01, min(1.0, (y + bh) / scale_f))
+            raw_items.append(
                 DetectionItem(
                     id=f"ai-{rank}",
                     rect=NormRect(left=x1, top=y1, right=x2, bottom=y2),
@@ -189,17 +218,17 @@ class KheryneMLEngine:
                     confidence=min(0.99, round(scores_list[int(idx)], 3)),
                 )
             )
-        return results
+        return self._suppress_nested_detections(raw_items)[:6]
 
     def detect_candidates(self, bgr: np.ndarray) -> List[DetectionItem]:
         if self.detector_session is not None:
             inp_shape = self.detector_session.get_inputs()[0].shape
             if len(inp_shape) == 4:
-                yolo_boxes = self._run_yolo_4d_detector(bgr, conf_thresh=0.25)
+                yolo_boxes = self._run_yolo_4d_detector(bgr, conf_thresh=0.28)
                 if yolo_boxes:
                     return yolo_boxes
             else:
-                proposals = propose_nematode_regions(bgr, max_proposals=14)
+                proposals = propose_nematode_regions(bgr, max_proposals=8)
                 if proposals:
                     feats = []
                     rects = []
@@ -211,47 +240,33 @@ class KheryneMLEngine:
                         rects.append(nr)
                         heuristics.append(h_sc)
                     onnx_probs = self._score_detector_feature_batch(np.stack(feats, axis=0))
-                    h_px, w_px = bgr.shape[:2]
-                    boxes_px = []
-                    scores = []
-                    kept_rects = []
-                    for nr, p_onnx, h_sc in zip(rects, onnx_probs, heuristics):
-                        combined = float(0.75 * float(p_onnx) + 0.25 * float(h_sc))
-                        if combined >= 0.42:
-                            boxes_px.append(
-                                [
-                                    int(nr.left * w_px),
-                                    int(nr.top * h_px),
-                                    int((nr.right - nr.left) * w_px),
-                                    int((nr.bottom - nr.top) * h_px),
-                                ]
-                            )
-                            scores.append(combined)
-                            kept_rects.append(nr)
-                    if boxes_px:
-                        idxs = cv2.dnn.NMSBoxes(boxes_px, scores, 0.42, 0.35)
-                        if len(idxs) > 0:
-                            return [
+                    raw_items: List[DetectionItem] = []
+                    for rank, (nr, p_onnx, h_sc) in enumerate(zip(rects, onnx_probs, heuristics)):
+                        combined = float(0.78 * float(p_onnx) + 0.22 * float(h_sc))
+                        if combined >= 0.48:
+                            raw_items.append(
                                 DetectionItem(
                                     id=f"ai-{rank}",
-                                    rect=kept_rects[int(i)],
+                                    rect=nr,
                                     kind="ai",
-                                    confidence=min(0.99, round(scores[int(i)], 3)),
+                                    confidence=min(0.99, round(combined, 3)),
                                 )
-                                for rank, i in enumerate(np.array(idxs).flatten()[:6])
-                            ]
+                            )
+                    if raw_items:
+                        return self._suppress_nested_detections(raw_items)[:5]
 
-        # Illumination-invariant OpenCV fallback when detector.onnx is not trained yet
-        proposals = propose_nematode_regions(bgr, max_proposals=5)
-        return [
-            DetectionItem(
-                id=f"ai-{idx}",
-                rect=NormRect(left=l, top=t, right=r, bottom=b),
-                kind="ai",
-                confidence=round(sc, 2),
-            )
-            for idx, (l, t, r, b, sc) in enumerate(proposals)
-        ]
+        proposals = propose_nematode_regions(bgr, max_proposals=4)
+        return self._suppress_nested_detections(
+            [
+                DetectionItem(
+                    id=f"ai-{idx}",
+                    rect=NormRect(left=l, top=t, right=r, bottom=b),
+                    kind="ai",
+                    confidence=round(sc, 2),
+                )
+                for idx, (l, t, r, b, sc) in enumerate(proposals)
+            ]
+        )
 
     def check_box(self, bgr: np.ndarray, rect: NormRect) -> BoxCheckResponse:
         crop = self._crop(bgr, rect)
@@ -270,10 +285,38 @@ class KheryneMLEngine:
 
         if self.detector_session is not None:
             inp_shape = self.detector_session.get_inputs()[0].shape
-            if len(inp_shape) == 2:
+            if len(inp_shape) == 4:
+                yolo_boxes = self._run_yolo_4d_detector(bgr, conf_thresh=0.18)
+                best_ov = 0.0
+                best_sc = 0.0
+                ra = max(1e-6, (rect.right - rect.left) * (rect.bottom - rect.top))
+                for d in yolo_boxes:
+                    da = max(1e-6, (d.rect.right - d.rect.left) * (d.rect.bottom - d.rect.top))
+                    ix1, iy1 = max(rect.left, d.rect.left), max(rect.top, d.rect.top)
+                    ix2, iy2 = min(rect.right, d.rect.right), min(rect.bottom, d.rect.bottom)
+                    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                    iou = inter / (ra + da - inter + 1e-6)
+                    if iou > best_ov:
+                        best_ov = iou
+                        best_sc = d.confidence
+                if best_ov >= 0.22:
+                    return BoxCheckResponse(
+                        is_nematode=True,
+                        confidence=min(0.99, round(max(0.75, best_sc), 2)),
+                        reason=None,
+                        engine=self.detector_mode,
+                    )
+                if yolo_boxes:
+                    return BoxCheckResponse(
+                        is_nematode=False,
+                        confidence=0.82,
+                        reason="Not a nematode / debris",
+                        engine=self.detector_mode,
+                    )
+            else:
                 feat = extract_morphological_features(crop, self._rect_aspect(bgr, rect))[None, :]
                 prob = float(self._score_detector_feature_batch(feat)[0])
-                if prob >= 0.40:
+                if prob >= 0.44:
                     return BoxCheckResponse(
                         is_nematode=True,
                         confidence=min(0.99, round(prob, 2)),
@@ -326,10 +369,17 @@ class KheryneMLEngine:
         inp_meta = self.classifier_session.get_inputs()[0]
 
         if len(inp_meta.shape) == 4:
-            resized = cv2.resize(crop, (224, 224))
-            rgb = resized[:, :, ::-1].astype(np.float32) / 255.0
-            chw = (rgb.transpose(2, 0, 1) - _IMAGENET_MEAN) / _IMAGENET_STD
-            logits = np.squeeze(self.classifier_session.run(None, {inp_meta.name: chw[None, ...]})[0])
+            # Test-time augmentation across original + horizontal flip for CNN stability
+            batches = []
+            for variant in (crop, cv2.flip(crop, 1)):
+                resized = cv2.resize(variant, (224, 224))
+                rgb = resized[:, :, ::-1].astype(np.float32) / 255.0
+                batches.append((rgb.transpose(2, 0, 1) - _IMAGENET_MEAN) / _IMAGENET_STD)
+            logits_list = [
+                np.squeeze(self.classifier_session.run(None, {inp_meta.name: b[None, ...]})[0])
+                for b in batches
+            ]
+            logits = np.mean(np.stack(logits_list, axis=0), axis=0)
             if logits.ndim == 0:
                 logits = np.array([float(logits)], dtype=np.float32)
             exp = np.exp(logits - np.max(logits))

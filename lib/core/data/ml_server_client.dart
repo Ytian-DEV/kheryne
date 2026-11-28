@@ -40,6 +40,7 @@ class MlServerHealth {
 class MlTrainResult {
   const MlTrainResult({
     required this.modelVersion,
+    required this.trainingBackend,
     required this.sampleCount,
     required this.cropCount,
     required this.trainedGenera,
@@ -49,6 +50,7 @@ class MlTrainResult {
   });
 
   final String modelVersion;
+  final String trainingBackend;
   final int sampleCount;
   final int cropCount;
   final List<String> trainedGenera;
@@ -246,8 +248,9 @@ class MlServerClient {
   }
 
   Future<MlTrainResult> trainModels({
-    int epochsDetector = 20,
-    int epochsClassifier = 28,
+    int epochsDetector = 12,
+    int epochsClassifier = 24,
+    String? localDatasetDir,
   }) async {
     http.Response resp;
     try {
@@ -261,9 +264,11 @@ class MlServerClient {
             body: jsonEncode({
               'epochs_detector': epochsDetector,
               'epochs_classifier': epochsClassifier,
+              if (localDatasetDir != null && localDatasetDir.trim().isNotEmpty)
+                'local_dataset_dir': localDatasetDir.trim(),
             }),
           )
-          .timeout(const Duration(minutes: 12));
+          .timeout(const Duration(minutes: 25));
     } catch (_) {
       throw const MlModelUnavailableException(
         'Cannot reach the Python ML server on port 7860. Make sure server/ is running first.',
@@ -283,6 +288,7 @@ class MlServerClient {
     final rawGenera = body['trained_genera'] as List<dynamic>? ?? const <dynamic>[];
     return MlTrainResult(
       modelVersion: body['model_version'] as String? ?? '0.1.0',
+      trainingBackend: body['training_backend'] as String? ?? 'deep-yolov8-mobilenet',
       sampleCount: (body['sample_count'] as num? ?? 0).toInt(),
       cropCount: (body['crop_count'] as num? ?? 0).toInt(),
       trainedGenera: [for (final g in rawGenera) g.toString()],

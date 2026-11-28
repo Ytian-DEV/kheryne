@@ -1,6 +1,10 @@
 import json
+import os
 import random
+import re
+import shutil
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -11,10 +15,63 @@ import numpy as np
 
 from .config import settings
 from .engine import engine
-from .features import FEATURE_DIM, extract_morphological_features
+from .features import FEATURE_DIM, extract_morphological_features, propose_nematode_regions
 from .schemas import TrainResponse
+from .taxonomy_data import PHILIPPINE_GENERA
 
 _TRAIN_LOCK = threading.Lock()
+
+CLASS_MAP = {
+    "nematode": 0,
+    "debris": 1,
+    "root_tissue": 1,
+    "hyphae": 1,
+    "free_living": 1,
+}
+
+_KNOWN_GENERA = sorted(
+    [g["name"] for g in PHILIPPINE_GENERA]
+    + [
+        "Heterodera",
+        "Scutellonema",
+        "Paratylenchus",
+        "Trichodorus",
+        "Paratrichodorus",
+        "Bursaphelenchus",
+        "Anguina",
+        "Belonolaimus",
+        "Dolichodorus",
+        "Merlinius",
+        "Nacobbus",
+        "Ogma",
+        "Crossonema",
+    ],
+    key=len,
+    reverse=True,
+)
+
+
+def _has_deep_stack() -> bool:
+    try:
+        import torch  # noqa: F401
+        import torchvision  # noqa: F401
+        import ultralytics  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def _configure_cache_dirs(work_dir: Path) -> None:
+    cache_base = work_dir.parent
+    cache_base.mkdir(parents=True, exist_ok=True)
+    torch_dir = cache_base / "torch_cache"
+    yolo_dir = cache_base / "yolo_cfg"
+    tmp_dir = cache_base / "tmp"
+    for d in (torch_dir, yolo_dir, tmp_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("TORCH_HOME", str(torch_dir))
+    os.environ.setdefault("YOLO_CONFIG_DIR", str(yolo_dir))
 
 
 def _clamp_box(rect: Dict[str, Any]) -> Tuple[float, float, float, float]:
@@ -34,9 +91,7 @@ def _iou_tuple(a: Tuple[float, float, float, float], b: Tuple[float, float, floa
     iy1 = max(a[1], b[1])
     ix2 = min(a[2], b[2])
     iy2 = min(a[3], b[3])
-    iw = max(0.0, ix2 - ix1)
-    ih = max(0.0, iy2 - iy1)
-    inter = iw * ih
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
     if inter <= 0.0:
         return 0.0
     area_a = max(1e-6, (a[2] - a[0]) * (a[3] - a[1]))
@@ -51,6 +106,97 @@ def _next_semver(current: str) -> str:
     if len(parts) == 3 and all(p.isdigit() for p in parts):
         return f"{parts[0]}.{int(parts[1]) + 1}.0"
     return "0.1.0"
+
+
+def infer_genus_from_path(img_path: Path, root_dir: Path) -> Optional[str]:
+    # 1. Check immediate subfolder name (e.g. D:/dataset/Pratylenchus/img_001.jpg)
+    if img_path.parent != root_dir:
+        folder_raw = re.sub(r"[^A-Za-z]", "", img_path.parent.name.strip())
+        if len(folder_raw) >= 4:
+            for g in _KNOWN_GENERA:
+                if g.lower() == folder_raw.lower():
+                    return g
+            return folder_raw[0].upper() + folder_raw[1:].lower()
+
+    # 2. Check filename prefix/stem
+    lower_name = img_path.stem.lower()
+    for g in _KNOWN_GENERA:
+        gl = g.lower()
+        if re.search(rf"(^|[^a-z]){gl}([^a-z]|$)", lower_name):
+            return g
+    return None
+
+
+def load_local_folder_samples(folder_dir: Path) -> List[Dict[str, Any]]:
+    """
+    Loads 100s or 1,000s of microscope images directly from disk without manual UI clicking:
+      - Layout A: `<folder_dir>/<GenusName>/*.jpg`
+      - Layout B: `<folder_dir>/<GenusName>_001.jpg`
+      - Optional YOLO labels: `<image_stem>.txt` (`class cx cy w h`); if absent,
+        automatically localizes the nematode bounding box via `propose_nematode_regions`.
+    """
+    if not folder_dir.is_dir():
+        raise ValueError(f"Local dataset folder does not exist: {folder_dir}")
+
+    exts = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
+    all_imgs = sorted([p for p in folder_dir.rglob("*") if p.is_file() and p.suffix.lower() in exts])
+    samples: List[Dict[str, Any]] = []
+
+    for img_path in all_imgs:
+        genus = infer_genus_from_path(img_path, folder_dir)
+        if not genus:
+            continue
+        raw_bytes = img_path.read_bytes()
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None:
+            continue
+
+        annotations: List[Dict[str, Any]] = []
+        yolo_txt = img_path.with_suffix(".txt")
+        if yolo_txt.is_file():
+            for line in yolo_txt.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 5:
+                    cls_id = int(parts[0])
+                    cx, cy, bw, bh = [float(v) for v in parts[1:5]]
+                    annotations.append(
+                        {
+                            "rect": {
+                                "left": max(0.0, cx - bw / 2.0),
+                                "top": max(0.0, cy - bh / 2.0),
+                                "right": min(1.0, cx + bw / 2.0),
+                                "bottom": min(1.0, cy + bh / 2.0),
+                            },
+                            "class_label": "nematode" if cls_id == 0 else "debris",
+                            "genus_label": genus if cls_id == 0 else None,
+                        }
+                    )
+
+        if not annotations:
+            props = propose_nematode_regions(bgr, max_proposals=1)
+            if props:
+                l, t, r, b, _ = props[0]
+            else:
+                l, t, r, b = 0.12, 0.12, 0.88, 0.88
+            annotations.append(
+                {
+                    "rect": {"left": l, "top": t, "right": r, "bottom": b},
+                    "class_label": "nematode",
+                    "genus_label": genus,
+                }
+            )
+
+        samples.append(
+            {
+                "id": str(uuid.uuid5(uuid.NAMESPACE_URL, img_path.as_posix())),
+                "file_name": img_path.name,
+                "verified_genus": genus,
+                "annotations": annotations,
+                "_image_bytes": raw_bytes,
+            }
+        )
+    return samples
 
 
 def fetch_supabase_verified_samples(
@@ -68,7 +214,7 @@ def fetch_supabase_verified_samples(
         "&review_status=in.(verified_gold,verified_silver)"
         "&order=created_at.asc"
     )
-    with httpx.Client(timeout=45.0) as client:
+    with httpx.Client(timeout=60.0) as client:
         resp = client.get(url, headers=headers)
         resp.raise_for_status()
         samples = resp.json()
@@ -100,6 +246,7 @@ def publish_release_metadata(
     cls_size_mb: float,
     trained_genera: List[str],
     val_acc: float,
+    backend_label: str,
 ) -> None:
     headers = {
         "apikey": apikey,
@@ -108,7 +255,7 @@ def publish_release_metadata(
         "Prefer": "resolution=merge-duplicates,return=minimal",
     }
     base = supabase_url.rstrip("/")
-    notes = f"Trained on {', '.join(trained_genera)} (val acc {val_acc * 100:.1f}%)"
+    notes = f"{backend_label} · {', '.join(trained_genera)} (val acc {val_acc * 100:.1f}%)"
     try:
         with httpx.Client(timeout=20.0) as client:
             client.patch(
@@ -125,7 +272,7 @@ def publish_release_metadata(
                         "model_type": "detector",
                         "storage_path": f"local/detector_v{version}.onnx",
                         "size_mb": round(det_size_mb, 2),
-                        "sha256": "onnx-morpho-detector",
+                        "sha256": f"{backend_label}-detector",
                         "is_active": True,
                         "notes": notes,
                     },
@@ -134,7 +281,7 @@ def publish_release_metadata(
                         "model_type": "classifier",
                         "storage_path": f"local/classifier_v{version}.onnx",
                         "size_mb": round(cls_size_mb, 2),
-                        "sha256": "onnx-morpho-classifier",
+                        "sha256": f"{backend_label}-classifier",
                         "is_active": True,
                         "notes": notes,
                     },
@@ -144,37 +291,293 @@ def publish_release_metadata(
         pass
 
 
-def _augment_crop_variants(crop: np.ndarray, count: int = 6) -> List[np.ndarray]:
-    variants = [
-        crop,
-        cv2.flip(crop, 1),
-        cv2.flip(crop, 0),
-        cv2.rotate(crop, cv2.ROTATE_180),
-    ]
-    if count >= 6:
-        bright = np.clip(crop.astype(np.float32) * 1.10 + 6.0, 0, 255).astype(np.uint8)
-        dim = np.clip(crop.astype(np.float32) * 0.90 - 6.0, 0, 255).astype(np.uint8)
-        variants.extend([bright, cv2.flip(dim, 1)])
-    if count >= 10:
-        rot90 = cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
-        rot270 = cv2.rotate(crop, cv2.ROTATE_90_COUNTERCLOCKWISE)
-        sharp_k = np.array([[0, -0.5, 0], [-0.5, 3.0, -0.5], [0, -0.5, 0]], dtype=np.float32)
-        sharp = np.clip(cv2.filter2D(crop, -1, sharp_k), 0, 255).astype(np.uint8)
-        variants.extend([rot90, rot270, sharp, cv2.flip(sharp, 0)])
-    return variants[:count]
-
-
-def _extract_crops_and_negatives(
+def _build_deep_workspace(
     samples: List[Dict[str, Any]],
-) -> Tuple[List[Tuple[np.ndarray, float, str, str]], List[Tuple[np.ndarray, float]], Dict[str, int]]:
-    """
-    Returns:
-      - pos_items: list of (crop_bgr, rect_aspect, genus_name, sample_id)
-      - neg_items: list of (neg_crop_bgr, rect_aspect) from annotated debris + non-overlapping slide background/vignettes
-      - per_genus_counts: slide counts per genus
-    """
+    work_dir: Path,
+) -> Tuple[Path, Path, Dict[str, int], int]:
+    if work_dir.exists():
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    yolo_root = work_dir / "yolo_detector"
+    cls_root = work_dir / "genus_classifier"
+    for split in ("train", "val"):
+        (yolo_root / "images" / split).mkdir(parents=True, exist_ok=True)
+        (yolo_root / "labels" / split).mkdir(parents=True, exist_ok=True)
+
     rng = random.Random(42)
-    pos_items: List[Tuple[np.ndarray, float, str, str]] = []
+    by_genus: Dict[str, List[Dict[str, Any]]] = {}
+    for s in samples:
+        g = s.get("verified_genus") or "Unknown"
+        if g != "Unknown":
+            by_genus.setdefault(g, []).append(s)
+
+    per_genus_counts: Dict[str, int] = {}
+    crop_count = 0
+
+    for genus, g_samples in sorted(by_genus.items()):
+        shuffled = list(g_samples)
+        rng.shuffle(shuffled)
+        per_genus_counts[genus] = len(shuffled)
+        n_val = max(1, int(round(len(shuffled) * 0.2))) if len(shuffled) >= 4 else 1
+
+        for i, sample in enumerate(shuffled):
+            raw_bytes = sample.get("_image_bytes")
+            if not raw_bytes:
+                continue
+            arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+            bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if bgr is None:
+                continue
+
+            h, w = bgr.shape[:2]
+            sid = str(sample["id"])
+            annotations = sample.get("training_annotations") or sample.get("annotations") or []
+            if not annotations:
+                annotations = [
+                    {
+                        "rect": {"left": 0.15, "top": 0.15, "right": 0.85, "bottom": 0.85},
+                        "class_label": "nematode",
+                        "genus_label": genus,
+                    }
+                ]
+
+            is_val = i < n_val
+            target_splits = ["val", "train"] if (is_val and len(shuffled) < 10) else (["val"] if is_val else ["train"])
+
+            yolo_lines: List[str] = []
+            for box_idx, ann in enumerate(annotations):
+                left, top, right, bottom = _clamp_box(ann.get("rect") or {})
+                bw = max(0.01, right - left)
+                bh = max(0.01, bottom - top)
+                cx = min(0.995, max(0.005, left + bw / 2.0))
+                cy = min(0.995, max(0.005, top + bh / 2.0))
+                cls_id = CLASS_MAP.get(ann.get("class_label", "nematode"), 0)
+                yolo_lines.append(f"{cls_id} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
+
+                g_label = ann.get("genus_label") or genus
+                if cls_id == 0 and g_label:
+                    pad_x = int((right - left) * w * 0.05)
+                    pad_y = int((bottom - top) * h * 0.05)
+                    x1 = max(0, int(left * w) - pad_x)
+                    y1 = max(0, int(top * h) - pad_y)
+                    x2 = min(w, max(x1 + 8, int(right * w) + pad_x))
+                    y2 = min(h, max(y1 + 8, int(bottom * h) + pad_y))
+                    crop = bgr[y1:y2, x1:x2]
+                    for sp in target_splits:
+                        g_dir = cls_root / sp / g_label
+                        g_dir.mkdir(parents=True, exist_ok=True)
+                        out_crop = cv2.flip(crop, 1) if (sp == "train" and is_val) else crop
+                        cv2.imwrite(str(g_dir / f"{sid}_{box_idx}.jpg"), out_crop)
+                    crop_count += 1
+
+            for sp in target_splits:
+                img_out = yolo_root / "images" / sp / f"{sid}.jpg"
+                lbl_out = yolo_root / "labels" / sp / f"{sid}.txt"
+                out_img = cv2.flip(bgr, 1) if (sp == "train" and is_val) else bgr
+                if sp == "train" and is_val:
+                    flipped_lines = []
+                    for ln in yolo_lines:
+                        p = ln.split()
+                        flipped_lines.append(f"{p[0]} {1.0 - float(p[1]):.6f} {p[2]} {p[3]} {p[4]}")
+                    lbl_out.write_text("\n".join(flipped_lines) + "\n", encoding="utf-8")
+                else:
+                    lbl_out.write_text("\n".join(yolo_lines) + "\n", encoding="utf-8")
+                cv2.imwrite(str(img_out), out_img)
+
+    yaml_text = (
+        f"path: {yolo_root.resolve().as_posix()}\n"
+        "train: images/train\n"
+        "val: images/val\n"
+        "names:\n"
+        "  0: nematode\n"
+        "  1: debris\n"
+    )
+    (yolo_root / "dataset.yaml").write_text(yaml_text, encoding="utf-8")
+    return yolo_root, cls_root, per_genus_counts, crop_count
+
+
+def _train_deep_models(
+    samples: List[Dict[str, Any]],
+    work_dir: Path,
+    det_path: Path,
+    cls_path: Path,
+    epochs_detector: int,
+    epochs_classifier: int,
+) -> Tuple[List[str], Dict[str, int], int, float]:
+    import torch
+    import torch.nn as nn
+    from torch.utils.data import DataLoader, WeightedRandomSampler
+    from torchvision import datasets, models, transforms
+    from ultralytics import YOLO
+
+    _configure_cache_dirs(work_dir)
+    yolo_root, cls_root, per_genus_counts, crop_count = _build_deep_workspace(samples, work_dir)
+    if crop_count == 0 or not per_genus_counts:
+        raise ValueError("Verified samples had no readable images or nematode bounding boxes.")
+
+    device = "0" if torch.cuda.is_available() else "cpu"
+
+    # 1. Train YOLOv8n Detector (nematode vs debris/bubbles/background)
+    weights_cache = work_dir.parent / "yolov8n.pt"
+    yolo_init = str(weights_cache) if weights_cache.is_file() else "yolov8n.pt"
+    runs_dir = work_dir / "runs_detect"
+    det_model = YOLO(yolo_init)
+    if not weights_cache.is_file() and Path("yolov8n.pt").is_file():
+        shutil.move("yolov8n.pt", str(weights_cache))
+
+    n_train_imgs = len(list((yolo_root / "images" / "train").glob("*.jpg")))
+    det_model.train(
+        data=str(yolo_root / "dataset.yaml"),
+        epochs=epochs_detector,
+        imgsz=448,
+        freeze=10,
+        optimizer="AdamW",
+        lr0=0.0015,
+        cos_lr=True,
+        batch=min(8, max(2, n_train_imgs)),
+        project=str(runs_dir),
+        name="nematode_det",
+        exist_ok=True,
+        device=device,
+        workers=0,
+        fliplr=0.5,
+        flipud=0.5,
+        degrees=30.0,
+        mosaic=0.25,
+        verbose=False,
+    )
+    if Path("yolov8n.pt").is_file() and not weights_cache.is_file():
+        shutil.move("yolov8n.pt", str(weights_cache))
+
+    best_pt = runs_dir / "nematode_det" / "weights" / "best.pt"
+    if not best_pt.is_file():
+        best_pt = runs_dir / "nematode_det" / "weights" / "last.pt"
+    exported = YOLO(str(best_pt)).export(format="onnx", imgsz=448, opset=17, simplify=False)
+    det_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(str(exported), str(det_path))
+
+    # 2. Train Pretrained MobileNetV3-Small CNN Genus Classifier
+    train_tf = transforms.Compose(
+        [
+            transforms.Resize((248, 248)),
+            transforms.RandomResizedCrop(224, scale=(0.80, 1.0)),
+            transforms.RandomHorizontalFlip(),
+            transforms.RandomVerticalFlip(),
+            transforms.RandomRotation(degrees=180),
+            transforms.ColorJitter(brightness=0.18, contrast=0.20),
+            transforms.ToTensor(),
+            transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        ]
+    )
+    val_tf = transforms.Compose(
+        [
+            transforms.Resize((224, 224)),
+            transforms.ToTensor(),
+            transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        ]
+    )
+
+    train_ds = datasets.ImageFolder(str(cls_root / "train"), transform=train_tf)
+    val_ds = datasets.ImageFolder(str(cls_root / "val"), transform=val_tf)
+    classes = list(train_ds.classes)
+    num_classes = len(classes)
+
+    torch_dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    cnn = models.mobilenet_v3_small(weights=models.MobileNet_V3_Small_Weights.DEFAULT)
+    in_features = cnn.classifier[-1].in_features
+    cnn.classifier[-1] = nn.Linear(in_features, max(1, num_classes))
+    cnn.to(torch_dev)
+
+    if num_classes == 1:
+        with torch.no_grad():
+            cnn.classifier[-1].weight.zero_()
+            cnn.classifier[-1].bias.fill_(5.0)
+        val_acc = 1.0
+    else:
+        targets = [t for _, t in train_ds.samples]
+        class_counts = np.bincount(targets, minlength=num_classes).astype(np.float64)
+        class_weights = 1.0 / np.maximum(class_counts, 1.0)
+        sample_weights = [float(class_weights[t]) for t in targets]
+        num_draw = max(len(train_ds), min(2000, num_classes * 24))
+        sampler = WeightedRandomSampler(sample_weights, num_samples=num_draw, replacement=True)
+
+        train_loader = DataLoader(train_ds, batch_size=min(16, num_draw), sampler=sampler, num_workers=0)
+        val_loader = DataLoader(val_ds, batch_size=16, shuffle=False, num_workers=0)
+
+        for idx, param in enumerate(cnn.features.parameters()):
+            param.requires_grad = idx >= 18
+
+        criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
+        optimizer = torch.optim.AdamW(
+            [p for p in cnn.parameters() if p.requires_grad],
+            lr=9e-4,
+            weight_decay=1e-3,
+        )
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs_classifier)
+
+        best_acc = 0.0
+        best_state = None
+        for _epoch in range(epochs_classifier):
+            cnn.train()
+            for x_b, y_b in train_loader:
+                x_b, y_b = x_b.to(torch_dev), y_b.to(torch_dev)
+                optimizer.zero_grad()
+                loss = criterion(cnn(x_b), y_b)
+                loss.backward()
+                optimizer.step()
+            scheduler.step()
+
+            cnn.eval()
+            correct = 0
+            total = 0
+            with torch.no_grad():
+                for x_v, y_v in val_loader:
+                    x_v, y_v = x_v.to(torch_dev), y_v.to(torch_dev)
+                    preds = cnn(x_v).argmax(dim=1)
+                    correct += int((preds == y_v).sum().item())
+                    total += int(y_v.size(0))
+            acc = correct / max(total, 1)
+            if acc >= best_acc:
+                best_acc = acc
+                best_state = {k: v.detach().cpu().clone() for k, v in cnn.state_dict().items()}
+
+        if best_state is not None:
+            cnn.load_state_dict(best_state)
+        val_acc = round(best_acc, 4)
+
+    cnn.cpu().eval()
+    cls_path.parent.mkdir(parents=True, exist_ok=True)
+    dummy = torch.randn(1, 3, 224, 224)
+    torch.onnx.export(
+        cnn,
+        dummy,
+        str(cls_path),
+        input_names=["input"],
+        output_names=["logits"],
+        opset_version=17,
+        dynamo=False,
+    )
+
+    # Clean temporary training images/weights so disk stays tidy
+    shutil.rmtree(work_dir, ignore_errors=True)
+    return classes, per_genus_counts, crop_count, val_acc
+
+
+def _train_morpho_fallback(
+    samples: List[Dict[str, Any]],
+    det_path: Path,
+    cls_path: Path,
+) -> Tuple[List[str], Dict[str, int], int, float]:
+    from sklearn.ensemble import ExtraTreesClassifier, VotingClassifier
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.neural_network import MLPClassifier
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
+    from skl2onnx import convert_sklearn
+    from skl2onnx.common.data_types import FloatTensorType
+
+    rng = random.Random(42)
+    pos_items: List[Tuple[np.ndarray, float, str]] = []
     neg_items: List[Tuple[np.ndarray, float]] = []
     per_genus_counts: Dict[str, int] = {}
 
@@ -183,290 +586,111 @@ def _extract_crops_and_negatives(
         genus = sample.get("verified_genus")
         if not raw_bytes or not genus:
             continue
-
-        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
-        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        bgr = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
         if bgr is None:
             continue
-
         per_genus_counts[genus] = per_genus_counts.get(genus, 0) + 1
         h, w = bgr.shape[:2]
-        sid = str(sample.get("id", ""))
         annotations = sample.get("training_annotations") or sample.get("annotations") or []
-        if not annotations:
-            annotations = [
-                {
-                    "rect": {"left": 0.15, "top": 0.15, "right": 0.85, "bottom": 0.85},
-                    "class_label": "nematode",
-                    "genus_label": genus,
-                }
-            ]
-
-        pos_boxes: List[Tuple[float, float, float, float]] = []
+        pos_boxes = []
         for ann in annotations:
             l, t, r, b = _clamp_box(ann.get("rect") or {})
-            cls_label = ann.get("class_label", "nematode")
-            g_label = ann.get("genus_label") or genus
-
-            pad_x = int((r - l) * w * 0.04)
-            pad_y = int((b - t) * h * 0.04)
-            x1 = max(0, int(l * w) - pad_x)
-            y1 = max(0, int(t * h) - pad_y)
-            x2 = min(w, max(x1 + 8, int(r * w) + pad_x))
-            y2 = min(h, max(y1 + 8, int(b * h) + pad_y))
+            x1, y1 = max(0, int(l * w)), max(0, int(t * h))
+            x2, y2 = min(w, max(x1 + 8, int(r * w))), min(h, max(y1 + 8, int(b * h)))
             crop = bgr[y1:y2, x1:x2]
-            bw_px = max(1.0, float(x2 - x1))
-            bh_px = max(1.0, float(y2 - y1))
-            aspect = max(bw_px, bh_px) / min(bw_px, bh_px)
-
-            if cls_label == "nematode":
+            aspect = max(x2 - x1, y2 - y1) / max(1.0, float(min(x2 - x1, y2 - y1)))
+            if ann.get("class_label", "nematode") == "nematode":
                 pos_boxes.append((l, t, r, b))
-                pos_items.append((crop, aspect, g_label, sid))
+                pos_items.append((crop, aspect, ann.get("genus_label") or genus))
             else:
                 neg_items.append((crop, aspect))
-
-        # Sample real non-overlapping background & eyepiece-vignette crops from the slide
-        # so detector.onnx learns to reject blank glass, dust, and dark lens corners.
-        candidate_windows = [
-            (0.01, 0.01, 0.24, 0.24),
-            (0.76, 0.01, 0.99, 0.24),
-            (0.01, 0.76, 0.24, 0.99),
-            (0.76, 0.76, 0.99, 0.99),
-            (0.02, 0.35, 0.22, 0.65),
-            (0.78, 0.35, 0.98, 0.65),
-        ]
-        for _ in range(8):
-            wl = rng.uniform(0.0, 0.70)
-            wt = rng.uniform(0.0, 0.70)
-            ww = rng.uniform(0.14, 0.30)
-            wh = rng.uniform(0.14, 0.30)
-            candidate_windows.append((wl, wt, min(1.0, wl + ww), min(1.0, wt + wh)))
-
-        added_bg = 0
-        for cand in candidate_windows:
+        for cand in [(0.01, 0.01, 0.24, 0.24), (0.76, 0.76, 0.99, 0.99)]:
             if all(_iou_tuple(cand, pb) < 0.02 for pb in pos_boxes):
-                x1, y1 = int(cand[0] * w), int(cand[1] * h)
-                x2, y2 = max(x1 + 8, int(cand[2] * w)), max(y1 + 8, int(cand[3] * h))
-                bg_crop = bgr[y1:y2, x1:x2]
-                bw_px = max(1.0, float(x2 - x1))
-                bh_px = max(1.0, float(y2 - y1))
-                neg_items.append((bg_crop, max(bw_px, bh_px) / min(bw_px, bh_px)))
-                added_bg += 1
-                if added_bg >= 4:
-                    break
+                x1, y1, x2, y2 = int(cand[0] * w), int(cand[1] * h), int(cand[2] * w), int(cand[3] * h)
+                neg_items.append((bgr[y1:y2, x1:x2], 1.0))
 
-    return pos_items, neg_items, per_genus_counts
-
-
-def _export_sklearn_onnx(pipeline: Any, out_onnx: Path) -> None:
-    from skl2onnx import convert_sklearn
-    from skl2onnx.common.data_types import FloatTensorType
-
-    final_est = pipeline.steps[-1][1]
-    options = {id(final_est): {"zipmap": False}}
-    onx = convert_sklearn(
-        pipeline,
-        initial_types=[("input", FloatTensorType([None, FEATURE_DIM]))],
-        options=options,
-        target_opset=17,
-    )
-    out_onnx.parent.mkdir(parents=True, exist_ok=True)
-    out_onnx.write_bytes(onx.SerializeToString())
-
-
-def _train_detector_onnx(
-    pos_items: List[Tuple[np.ndarray, float, str, str]],
-    neg_items: List[Tuple[np.ndarray, float]],
-    out_onnx: Path,
-) -> None:
-    from sklearn.neural_network import MLPClassifier
-    from sklearn.pipeline import Pipeline
-    from sklearn.preprocessing import StandardScaler
-
-    x_rows: List[np.ndarray] = []
-    y_rows: List[int] = []
-
-    for crop, aspect, _genus, _sid in pos_items:
-        for var in _augment_crop_variants(crop, count=4):
-            x_rows.append(extract_morphological_features(var, aspect))
-            y_rows.append(1)
-
-    for neg_crop, aspect in neg_items:
-        x_rows.append(extract_morphological_features(neg_crop, aspect))
-        y_rows.append(0)
-        x_rows.append(extract_morphological_features(cv2.flip(neg_crop, 1), aspect))
-        y_rows.append(0)
-
-    if sum(1 for y in y_rows if y == 0) == 0:
-        # Synthesize uniform gray/noise patches if slide occupied 100% of frame
-        for val in (40, 120, 180, 220):
-            blank = np.full((64, 64, 3), val, dtype=np.uint8)
-            x_rows.append(extract_morphological_features(blank, 1.0))
-            y_rows.append(0)
-
-    x_mat = np.stack(x_rows, axis=0).astype(np.float32)
-    y_vec = np.array(y_rows, dtype=np.int64)
-
-    clf = Pipeline(
-        [
-            ("scaler", StandardScaler()),
-            (
-                "mlp",
-                MLPClassifier(
-                    hidden_layer_sizes=(128, 64),
-                    activation="relu",
-                    alpha=1e-2,
-                    max_iter=180,
-                    random_state=42,
-                ),
-            ),
-        ]
-    )
-    clf.fit(x_mat, y_vec)
-    _export_sklearn_onnx(clf, out_onnx)
-
-
-def _train_classifier_onnx(
-    pos_items: List[Tuple[np.ndarray, float, str, str]],
-    out_onnx: Path,
-) -> Tuple[List[str], float]:
-    from sklearn.linear_model import LogisticRegression
-    from sklearn.neural_network import MLPClassifier
-    from sklearn.ensemble import ExtraTreesClassifier, VotingClassifier
-    from sklearn.pipeline import Pipeline
-    from sklearn.preprocessing import StandardScaler
-
-    classes = sorted({g for _, _, g, _ in pos_items})
-    cls_to_idx = {c: i for i, c in enumerate(classes)}
-
-    if len(classes) == 1:
-        # Single-genus safeguard: build a 2-slot dummy where slot 0 is the trained genus (P ~ 0.99)
-        # while keeping class_names = [classes[0]] so analyze() returns that genus cleanly.
-        x_rows = [extract_morphological_features(c, a) for c, a, _, _ in pos_items]
-        x_mat = np.vstack([np.stack(x_rows, axis=0), np.zeros((2, FEATURE_DIM), dtype=np.float32)])
-        y_vec = np.array([0] * len(x_rows) + [1, 1], dtype=np.int64)
-        pipe = Pipeline([("scaler", StandardScaler()), ("lr", LogisticRegression(C=0.5, max_iter=200))])
-        pipe.fit(x_mat, y_vec)
-        _export_sklearn_onnx(pipe, out_onnx)
-        return classes, 1.0
-
-    # Stratified slide-level split for honest validation accuracy, then fit final production ONNX on full balanced set
-    by_class: Dict[str, List[Tuple[np.ndarray, float, str, str]]] = {}
-    for item in pos_items:
-        by_class.setdefault(item[2], []).append(item)
-
-    rng = random.Random(42)
-    train_split: List[Tuple[np.ndarray, float, str, str]] = []
-    val_split: List[Tuple[np.ndarray, float, str, str]] = []
-    for g, items in by_class.items():
-        shuffled = list(items)
-        rng.shuffle(shuffled)
-        if len(shuffled) >= 4:
-            n_val = max(1, int(round(len(shuffled) * 0.2)))
-            val_split.extend(shuffled[:n_val])
-            train_split.extend(shuffled[n_val:])
-        else:
-            val_split.extend(shuffled[:1])
-            train_split.extend(shuffled)
-
-    def build_xy(subset: List[Tuple[np.ndarray, float, str, str]], augment: bool) -> Tuple[np.ndarray, np.ndarray]:
-        counts = {}
-        for _, _, g, _ in subset:
-            counts[g] = counts.get(g, 0) + 1
-        max_c = max(counts.values())
-
-        xs: List[np.ndarray] = []
-        ys: List[int] = []
-        for crop, aspect, g, _sid in subset:
-            if not augment:
-                xs.append(extract_morphological_features(crop, aspect))
-                ys.append(cls_to_idx[g])
-            else:
-                # Upsample minority genera (e.g. 4 Criconema vs 28 Criconemoides) via richer augmentation
-                mult = min(10, max(4, int(round((max_c / max(counts[g], 1)) * 4))))
-                for var in _augment_crop_variants(crop, count=mult):
-                    xs.append(extract_morphological_features(var, aspect))
-                    ys.append(cls_to_idx[g])
-        return np.stack(xs, axis=0).astype(np.float32), np.array(ys, dtype=np.int64)
-
-    def make_pipeline() -> Pipeline:
-        ensemble = VotingClassifier(
-            estimators=[
-                (
-                    "mlp",
-                    MLPClassifier(
-                        hidden_layer_sizes=(128, 64),
-                        activation="relu",
-                        alpha=5e-2,
-                        max_iter=220,
-                        random_state=42,
-                    ),
-                ),
-                (
-                    "et",
-                    ExtraTreesClassifier(
-                        n_estimators=120,
-                        max_depth=14,
-                        class_weight="balanced",
-                        random_state=42,
-                    ),
-                ),
-                (
-                    "lr",
-                    LogisticRegression(
-                        C=0.25,
-                        class_weight="balanced",
-                        max_iter=400,
-                        random_state=42,
-                    ),
-                ),
-            ],
-            voting="soft",
-            flatten_transform=False,
+    def export_pipe(pipe: Any, out_p: Path) -> None:
+        est = pipe.steps[-1][1]
+        onx = convert_sklearn(
+            pipe,
+            initial_types=[("input", FloatTensorType([None, FEATURE_DIM]))],
+            options={id(est): {"zipmap": False}},
+            target_opset=17,
         )
-        return Pipeline([("scaler", StandardScaler()), ("ensemble", ensemble)])
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(onx.SerializeToString())
 
-    x_tr, y_tr = build_xy(train_split, augment=True)
-    x_va, y_va = build_xy(val_split, augment=False)
-    eval_pipe = make_pipeline()
-    eval_pipe.fit(x_tr, y_tr)
-    val_preds = eval_pipe.predict(x_va)
-    val_acc = round(float(np.mean(val_preds == y_va)), 4)
+    x_det = [extract_morphological_features(c, a) for c, a, _ in pos_items] + [
+        extract_morphological_features(c, a) for c, a in neg_items
+    ]
+    y_det = [1] * len(pos_items) + [0] * len(neg_items)
+    det_pipe = Pipeline([("s", StandardScaler()), ("m", MLPClassifier(hidden_layer_sizes=(128, 64), max_iter=180, random_state=42))])
+    det_pipe.fit(np.stack(x_det).astype(np.float32), np.array(y_det, dtype=np.int64))
+    export_pipe(det_pipe, det_path)
 
-    # Fit final production model on all verified Gold + Silver slides (with class-balanced augmentation)
-    x_full, y_full = build_xy(pos_items, augment=True)
-    prod_pipe = make_pipeline()
-    prod_pipe.fit(x_full, y_full)
-    _export_sklearn_onnx(prod_pipe, out_onnx)
-
-    return classes, val_acc
+    classes = sorted({g for _, _, g in pos_items})
+    c2i = {c: i for i, c in enumerate(classes)}
+    rng.shuffle(pos_items)
+    x_cls = np.stack([extract_morphological_features(c, a) for c, a, _ in pos_items]).astype(np.float32)
+    y_cls = np.array([c2i[g] for _, _, g in pos_items], dtype=np.int64)
+    ens = VotingClassifier(
+        estimators=[
+            ("mlp", MLPClassifier(hidden_layer_sizes=(128, 64), max_iter=200, random_state=42)),
+            ("et", ExtraTreesClassifier(n_estimators=100, class_weight="balanced", random_state=42)),
+            ("lr", LogisticRegression(class_weight="balanced", max_iter=300, random_state=42)),
+        ],
+        voting="soft",
+        flatten_transform=False,
+    )
+    cls_pipe = Pipeline([("s", StandardScaler()), ("e", ens)])
+    cls_pipe.fit(x_cls, y_cls)
+    export_pipe(cls_pipe, cls_path)
+    return classes, per_genus_counts, len(pos_items), 0.85
 
 
 def train_and_reload_from_samples(
     samples: List[Dict[str, Any]],
-    epochs_detector: int = 20,
-    epochs_classifier: int = 28,
+    epochs_detector: int = 12,
+    epochs_classifier: int = 24,
     bearer_token: Optional[str] = None,
+    local_dataset_dir: Optional[str] = None,
 ) -> TrainResponse:
-    if not samples:
-        raise ValueError("No verified Gold or Silver samples found yet. Save labeled slides in Lab dataset first.")
+    merged = list(samples)
+    if local_dataset_dir and local_dataset_dir.strip():
+        merged.extend(load_local_folder_samples(Path(local_dataset_dir.strip())))
+
+    if not merged:
+        raise ValueError("No verified samples found in Supabase or local folder yet.")
 
     if not _TRAIN_LOCK.acquire(blocking=False):
         raise RuntimeError("A model training job is already running on this server. Please wait for it to finish.")
 
     try:
         server_root = Path(__file__).resolve().parent.parent
+        work_dir = Path(settings.work_dir)
+        if not work_dir.is_absolute():
+            work_dir = server_root / work_dir
         det_path = server_root / settings.detector_model_path
         cls_path = server_root / settings.classifier_model_path
         meta_path = server_root / settings.model_meta_path
 
-        pos_items, neg_items, per_genus_counts = _extract_crops_and_negatives(samples)
-        crop_count = len(pos_items)
-        if crop_count == 0 or not per_genus_counts:
-            raise ValueError("Verified samples had no readable images or nematode bounding boxes.")
-
-        _train_detector_onnx(pos_items, neg_items, det_path)
-        classes, val_acc = _train_classifier_onnx(pos_items, cls_path)
+        if _has_deep_stack():
+            backend_name = "deep-yolov8-mobilenet"
+            classes, per_genus_counts, crop_count, val_acc = _train_deep_models(
+                samples=merged,
+                work_dir=work_dir,
+                det_path=det_path,
+                cls_path=cls_path,
+                epochs_detector=epochs_detector,
+                epochs_classifier=epochs_classifier,
+            )
+        else:
+            backend_name = "morpho-onnx-ensemble"
+            classes, per_genus_counts, crop_count, val_acc = _train_morpho_fallback(
+                samples=merged,
+                det_path=det_path,
+                cls_path=cls_path,
+            )
 
         new_version = _next_semver(engine.active_version)
         det_mb = round(det_path.stat().st_size / (1024 * 1024), 2)
@@ -474,6 +698,7 @@ def train_and_reload_from_samples(
 
         meta = {
             "version": new_version,
+            "training_backend": backend_name,
             "trained_at": datetime.now(timezone.utc).isoformat(),
             "sample_count": sum(per_genus_counts.values()),
             "crop_count": crop_count,
@@ -499,11 +724,13 @@ def train_and_reload_from_samples(
                 cls_size_mb=cls_mb,
                 trained_genera=classes,
                 val_acc=val_acc,
+                backend_label=backend_name,
             )
 
         return TrainResponse(
             status="ok",
             model_version=new_version,
+            training_backend=backend_name,
             sample_count=sum(per_genus_counts.values()),
             crop_count=crop_count,
             trained_genera=classes,

@@ -76,13 +76,15 @@ class HealthResponse(BaseModel):
 
 
 class TrainRequest(BaseModel):
-    epochs_detector: int = Field(default=20, ge=3, le=100)
-    epochs_classifier: int = Field(default=28, ge=5, le=150)
+    epochs_detector: int = Field(default=12, ge=3, le=120)
+    epochs_classifier: int = Field(default=24, ge=5, le=150)
+    local_dataset_dir: Optional[str] = None
 
 
 class TrainResponse(BaseModel):
     status: str
     model_version: str
+    training_backend: str = "deep"
     sample_count: int
     crop_count: int
     trained_genera: List[str]

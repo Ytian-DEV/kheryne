@@ -1,10 +1,11 @@
 """
 CLI trainer for Kheryne's 2-stage nematode vision pipeline:
 1. YOLOv8n candidate nematode vs. debris detector -> `server/models/detector.onnx`
-2. MobileNetV3 morphological genus classifier -> `server/models/classifier.onnx` + `model_meta.json`
+2. MobileNetV3-Small CNN genus classifier -> `server/models/classifier.onnx` + `model_meta.json`
 
-Supports either:
-- Live Supabase fetch (`SUPABASE_URL` + `SUPABASE_KEY`), OR
+Supports any combination of:
+- Live Supabase fetch (`SUPABASE_KEY`),
+- Direct 1,000+ image local disk folder (`--local-folder "D:\\my_1000_nematodes"`), OR
 - Offline pre-exported manifest (`--manifest <samples.json>` + `--local-cache-dir <specimens_dir>`).
 """
 
@@ -39,31 +40,34 @@ def load_samples_from_manifest(manifest_path: Path, cache_dir: Path) -> List[Dic
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train Kheryne detector.onnx and classifier.onnx")
-    parser.add_argument("--epochs-detector", type=int, default=20)
-    parser.add_argument("--epochs-classifier", type=int, default=28)
+    parser.add_argument("--epochs-detector", type=int, default=22)
+    parser.add_argument("--epochs-classifier", type=int, default=30)
+    parser.add_argument("--local-folder", type=str, default="", help="Folder of <GenusName>/*.jpg slides (100s or 1,000s of images)")
     parser.add_argument("--manifest", type=str, default="")
     parser.add_argument("--local-cache-dir", type=str, default="")
     args = parser.parse_args()
 
     os.chdir(Path(__file__).resolve().parent)
 
+    samples: List[Dict[str, Any]] = []
+    supabase_key = os.environ.get("SUPABASE_KEY") or settings.supabase_service_key
     if args.manifest and args.local_cache_dir:
         samples = load_samples_from_manifest(Path(args.manifest), Path(args.local_cache_dir))
-    else:
-        supabase_key = os.environ.get("SUPABASE_KEY") or settings.supabase_service_key
-        if not supabase_key:
-            raise SystemExit("Provide SUPABASE_KEY or --manifest + --local-cache-dir.")
+    elif supabase_key:
         samples = fetch_supabase_verified_samples(
             settings.supabase_url,
             settings.supabase_publishable_key,
             supabase_key,
         )
+    elif not args.local_folder:
+        raise SystemExit("Provide --local-folder <path>, SUPABASE_KEY, or --manifest + --local-cache-dir.")
 
     res = train_and_reload_from_samples(
         samples=samples,
         epochs_detector=args.epochs_detector,
         epochs_classifier=args.epochs_classifier,
-        bearer_token=os.environ.get("SUPABASE_KEY"),
+        bearer_token=supabase_key or None,
+        local_dataset_dir=args.local_folder or None,
     )
     print(json.dumps(res.model_dump(), indent=2))
 
