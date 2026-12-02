@@ -95,3 +95,26 @@ class TrainResponse(BaseModel):
     classifier_val_accuracy: float
     detector_engine: str
     classifier_engine: str
+
+
+class TrainStatusResponse(BaseModel):
+    job_id: Optional[str] = None
+    state: Literal["idle", "running", "completed", "failed"] = "idle"
+    stage: Literal[
+        "idle",
+        "downloading",
+        "preparing",
+        "detector",
+        "classifier",
+        "exporting",
+        "completed",
+        "failed",
+    ] = "idle"
+    stage_label: str = "Idle"
+    detail: Optional[str] = None
+    progress: float = Field(default=0.0, ge=0.0, le=1.0)
+    current_epoch: Optional[int] = None
+    total_epochs: Optional[int] = None
+    elapsed_seconds: float = 0.0
+    error: Optional[str] = None
+    result: Optional[TrainResponse] = None

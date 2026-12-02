@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart' show immutable;
 import 'package:http/http.dart' as http;
 
 import '../models/models.dart';
@@ -57,6 +58,42 @@ class MlTrainResult {
   final double detectorSizeMb;
   final double classifierSizeMb;
   final double valAccuracy;
+}
+
+@immutable
+class MlTrainStatus {
+  const MlTrainStatus({
+    this.jobId,
+    this.state = 'idle',
+    this.stage = 'idle',
+    this.stageLabel = 'Idle',
+    this.detail,
+    this.progress = 0.0,
+    this.currentEpoch,
+    this.totalEpochs,
+    this.elapsedSeconds = 0.0,
+    this.error,
+    this.result,
+  });
+
+  static const idle = MlTrainStatus();
+
+  final String? jobId;
+  final String state;
+  final String stage;
+  final String stageLabel;
+  final String? detail;
+  final double progress;
+  final int? currentEpoch;
+  final int? totalEpochs;
+  final double elapsedSeconds;
+  final String? error;
+  final MlTrainResult? result;
+
+  bool get isIdle => state == 'idle';
+  bool get isRunning => state == 'running';
+  bool get isCompleted => state == 'completed';
+  bool get isFailed => state == 'failed';
 }
 
 class MlDetectResult {
@@ -288,6 +325,64 @@ class MlServerClient {
     }
 
     final body = jsonDecode(resp.body) as Map<String, dynamic>;
+    return _parseTrainResult(body);
+  }
+
+  Future<MlTrainStatus> startTrainingJob({
+    int epochsDetector = 12,
+    int epochsClassifier = 24,
+    String? localDatasetDir,
+  }) async {
+    http.Response resp;
+    try {
+      resp = await http
+          .post(
+            _uri('/v1/train/start'),
+            headers: {
+              ..._headers(),
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({
+              'epochs_detector': epochsDetector,
+              'epochs_classifier': epochsClassifier,
+              if (localDatasetDir != null && localDatasetDir.trim().isNotEmpty)
+                'local_dataset_dir': localDatasetDir.trim(),
+            }),
+          )
+          .timeout(const Duration(seconds: 15));
+    } catch (_) {
+      throw const MlModelUnavailableException(
+        'Cannot reach the Python ML server on port 7860. Make sure server/ is running first.',
+      );
+    }
+
+    if (resp.statusCode != 200) {
+      var detail = 'Could not start training (${resp.statusCode}).';
+      try {
+        final err = jsonDecode(resp.body) as Map<String, dynamic>;
+        if (err['detail'] is String) detail = err['detail'] as String;
+      } catch (_) {}
+      throw MlModelUnavailableException(detail);
+    }
+
+    final body = jsonDecode(resp.body) as Map<String, dynamic>;
+    return _parseTrainStatus(body);
+  }
+
+  Future<MlTrainStatus?> fetchTrainingStatus() async {
+    try {
+      final resp = await http
+          .get(_uri('/v1/train/status'), headers: _headers())
+          .timeout(const Duration(seconds: 4));
+      if (resp.statusCode != 200) return null;
+      final body = jsonDecode(resp.body) as Map<String, dynamic>;
+      return _parseTrainStatus(body);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  MlTrainResult _parseTrainResult(Map<String, dynamic> body) {
     final rawGenera = body['trained_genera'] as List<dynamic>? ?? const <dynamic>[];
     return MlTrainResult(
       modelVersion: body['model_version'] as String? ?? '0.1.0',
@@ -298,6 +393,23 @@ class MlServerClient {
       detectorSizeMb: (body['detector_size_mb'] as num? ?? 0).toDouble(),
       classifierSizeMb: (body['classifier_size_mb'] as num? ?? 0).toDouble(),
       valAccuracy: (body['classifier_val_accuracy'] as num? ?? 0).toDouble(),
+    );
+  }
+
+  MlTrainStatus _parseTrainStatus(Map<String, dynamic> body) {
+    final rawResult = body['result'] as Map<String, dynamic>?;
+    return MlTrainStatus(
+      jobId: body['job_id'] as String?,
+      state: body['state'] as String? ?? 'idle',
+      stage: body['stage'] as String? ?? 'idle',
+      stageLabel: body['stage_label'] as String? ?? 'Idle',
+      detail: body['detail'] as String?,
+      progress: ((body['progress'] as num? ?? 0.0).toDouble()).clamp(0.0, 1.0),
+      currentEpoch: (body['current_epoch'] as num?)?.toInt(),
+      totalEpochs: (body['total_epochs'] as num?)?.toInt(),
+      elapsedSeconds: (body['elapsed_seconds'] as num? ?? 0.0).toDouble(),
+      error: body['error'] as String?,
+      result: rawResult == null ? null : _parseTrainResult(rawResult),
     );
   }
 }

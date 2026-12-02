@@ -15,8 +15,14 @@ from .schemas import (
     QualityResponse,
     TrainRequest,
     TrainResponse,
+    TrainStatusResponse,
 )
-from .trainer import fetch_supabase_verified_samples, train_and_reload_from_samples
+from .trainer import (
+    fetch_supabase_verified_samples,
+    get_train_status,
+    start_background_training,
+    train_and_reload_from_samples,
+)
 
 app = FastAPI(
     title="Kheryne ML Server",
@@ -111,6 +117,40 @@ async def train_models(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Training failed: {exc}") from exc
+
+
+@app.post("/v1/train/start", response_model=TrainStatusResponse)
+async def start_training(
+    payload: TrainRequest = Body(default=TrainRequest()),
+    authorization: Optional[str] = Header(default=None),
+    _user: Optional[dict] = Depends(verify_user),
+) -> TrainStatusResponse:
+    bearer = None
+    if authorization and authorization.lower().startswith("bearer "):
+        bearer = authorization.split(" ", 1)[1].strip()
+    elif settings.supabase_service_key:
+        bearer = settings.supabase_service_key
+
+    has_local = bool(payload.local_dataset_dir and payload.local_dataset_dir.strip())
+    if not bearer and not has_local:
+        raise HTTPException(
+            status_code=401,
+            detail="Sign in as an Owner or Scientist (or provide a local dataset folder) to train models.",
+        )
+
+    return start_background_training(
+        supabase_url=settings.supabase_url,
+        apikey=settings.supabase_publishable_key,
+        bearer_token=bearer,
+        epochs_detector=payload.epochs_detector,
+        epochs_classifier=payload.epochs_classifier,
+        local_dataset_dir=payload.local_dataset_dir,
+    )
+
+
+@app.get("/v1/train/status", response_model=TrainStatusResponse)
+async def training_status() -> TrainStatusResponse:
+    return get_train_status()
 
 
 @app.post("/v1/quality", response_model=QualityResponse)

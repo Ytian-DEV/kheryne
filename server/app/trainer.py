@@ -4,10 +4,11 @@ import random
 import re
 import shutil
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import httpx
@@ -16,10 +17,39 @@ import numpy as np
 from .config import settings
 from .engine import engine
 from .features import FEATURE_DIM, extract_morphological_features, propose_nematode_regions
-from .schemas import TrainResponse
+from .schemas import TrainResponse, TrainStatusResponse
 from .taxonomy_data import PHILIPPINE_GENERA
 
 _TRAIN_LOCK = threading.Lock()
+_STATE_LOCK = threading.Lock()
+_JOB_STATE: Dict[str, Any] = {
+    "job_id": None,
+    "state": "idle",
+    "stage": "idle",
+    "stage_label": "Idle",
+    "detail": None,
+    "progress": 0.0,
+    "current_epoch": None,
+    "total_epochs": None,
+    "started_at": None,
+    "elapsed_seconds": 0.0,
+    "error": None,
+    "result": None,
+}
+
+
+def _set_job_state(**updates: Any) -> None:
+    with _STATE_LOCK:
+        _JOB_STATE.update(updates)
+
+
+def get_train_status() -> TrainStatusResponse:
+    with _STATE_LOCK:
+        snap = dict(_JOB_STATE)
+    started_at = snap.pop("started_at", None)
+    if snap.get("state") == "running" and isinstance(started_at, (int, float)):
+        snap["elapsed_seconds"] = round(max(0.0, time.monotonic() - started_at), 1)
+    return TrainStatusResponse(**snap)
 
 CLASS_MAP = {
     "nematode": 0,
@@ -203,6 +233,7 @@ def fetch_supabase_verified_samples(
     supabase_url: str,
     apikey: str,
     bearer_token: str,
+    progress_cb: Optional[Callable[..., None]] = None,
 ) -> List[Dict[str, Any]]:
     headers = {
         "apikey": apikey,
@@ -214,13 +245,23 @@ def fetch_supabase_verified_samples(
         "&review_status=in.(verified_gold,verified_silver)"
         "&order=created_at.asc"
     )
+    if progress_cb:
+        progress_cb(
+            stage="downloading",
+            stage_label="Querying verified dataset index…",
+            detail="Fetching verified Gold & Silver slides from Supabase",
+            progress=0.02,
+            current_epoch=None,
+            total_epochs=None,
+        )
     with httpx.Client(timeout=60.0) as client:
         resp = client.get(url, headers=headers)
         resp.raise_for_status()
         samples = resp.json()
 
         hydrated: List[Dict[str, Any]] = []
-        for s in samples:
+        total = max(1, len(samples))
+        for idx, s in enumerate(samples):
             bucket = s.get("storage_bucket") or "training-dataset"
             storage_path = s["storage_path"]
             dl_url = f"{supabase_url.rstrip('/')}/storage/v1/object/authenticated/{bucket}/{storage_path}"
@@ -234,6 +275,15 @@ def fetch_supabase_verified_samples(
             if dl.status_code == 200 and dl.content:
                 s["_image_bytes"] = dl.content
                 hydrated.append(s)
+            if progress_cb and (idx == len(samples) - 1 or idx % 5 == 0):
+                progress_cb(
+                    stage="downloading",
+                    stage_label=f"Downloading slides ({idx + 1}/{len(samples)})",
+                    detail=f"{len(hydrated)} slide image(s) cached for training",
+                    progress=round(0.02 + 0.10 * ((idx + 1) / total), 3),
+                    current_epoch=None,
+                    total_epochs=None,
+                )
         return hydrated
 
 
@@ -403,12 +453,23 @@ def _train_deep_models(
     cls_path: Path,
     epochs_detector: int,
     epochs_classifier: int,
+    progress_cb: Optional[Callable[..., None]] = None,
 ) -> Tuple[List[str], Dict[str, int], int, float]:
     import torch
     import torch.nn as nn
     from torch.utils.data import DataLoader, WeightedRandomSampler
     from torchvision import datasets, models, transforms
     from ultralytics import YOLO
+
+    if progress_cb:
+        progress_cb(
+            stage="preparing",
+            stage_label="Preparing YOLO & classifier dataset",
+            detail=f"Splitting {len(samples)} slides into train & validation sets",
+            progress=0.14,
+            current_epoch=None,
+            total_epochs=None,
+        )
 
     _configure_cache_dirs(work_dir)
     yolo_root, cls_root, per_genus_counts, crop_count = _build_deep_workspace(samples, work_dir)
@@ -424,6 +485,28 @@ def _train_deep_models(
     det_model = YOLO(yolo_init)
     if not weights_cache.is_file() and Path("yolov8n.pt").is_file():
         shutil.move("yolov8n.pt", str(weights_cache))
+
+    if progress_cb:
+        def _on_yolo_epoch(trainer_obj: Any) -> None:
+            ep = min(epochs_detector, int(getattr(trainer_obj, "epoch", 0)) + 1)
+            progress_cb(
+                stage="detector",
+                stage_label=f"Stage 1/2 · YOLOv8 Detector (Epoch {ep}/{epochs_detector})",
+                detail=f"{len(per_genus_counts)} genera · {crop_count} nematode crops",
+                progress=round(0.18 + 0.44 * (ep / max(1, epochs_detector)), 3),
+                current_epoch=ep,
+                total_epochs=epochs_detector,
+            )
+
+        det_model.add_callback("on_fit_epoch_end", _on_yolo_epoch)
+        progress_cb(
+            stage="detector",
+            stage_label=f"Stage 1/2 · YOLOv8 Detector (Epoch 0/{epochs_detector})",
+            detail=f"Starting YOLOv8n on {device.upper()} ({crop_count} crops)",
+            progress=0.18,
+            current_epoch=0,
+            total_epochs=epochs_detector,
+        )
 
     n_train_imgs = len(list((yolo_root / "images" / "train").glob("*.jpg")))
     det_model.train(
@@ -448,6 +531,16 @@ def _train_deep_models(
     )
     if Path("yolov8n.pt").is_file() and not weights_cache.is_file():
         shutil.move("yolov8n.pt", str(weights_cache))
+
+    if progress_cb:
+        progress_cb(
+            stage="detector",
+            stage_label="Stage 1/2 · Exporting YOLOv8 to ONNX…",
+            detail="Saving detector weights",
+            progress=0.63,
+            current_epoch=epochs_detector,
+            total_epochs=epochs_detector,
+        )
 
     best_pt = runs_dir / "nematode_det" / "weights" / "best.pt"
     if not best_pt.is_file():
@@ -517,6 +610,15 @@ def _train_deep_models(
 
         best_acc = 0.0
         best_state = None
+        if progress_cb:
+            progress_cb(
+                stage="classifier",
+                stage_label=f"Stage 2/2 · Genus Classifier (Epoch 0/{epochs_classifier})",
+                detail=f"Training MobileNetV3 across {num_classes} genera",
+                progress=0.66,
+                current_epoch=0,
+                total_epochs=epochs_classifier,
+            )
         for _epoch in range(epochs_classifier):
             cnn.train()
             for x_b, y_b in train_loader:
@@ -540,10 +642,30 @@ def _train_deep_models(
             if acc >= best_acc:
                 best_acc = acc
                 best_state = {k: v.detach().cpu().clone() for k, v in cnn.state_dict().items()}
+            if progress_cb:
+                epoch_idx = _epoch + 1
+                progress_cb(
+                    stage="classifier",
+                    stage_label=f"Stage 2/2 · Genus Classifier (Epoch {epoch_idx}/{epochs_classifier})",
+                    detail=f"Validation accuracy: {acc * 100:.1f}% ({num_classes} genera)",
+                    progress=round(0.66 + 0.28 * (epoch_idx / max(1, epochs_classifier)), 3),
+                    current_epoch=epoch_idx,
+                    total_epochs=epochs_classifier,
+                )
 
         if best_state is not None:
             cnn.load_state_dict(best_state)
         val_acc = round(best_acc, 4)
+
+    if progress_cb:
+        progress_cb(
+            stage="exporting",
+            stage_label="Exporting Classifier ONNX & reloading…",
+            detail="Writing classifier.onnx",
+            progress=0.95,
+            current_epoch=None,
+            total_epochs=None,
+        )
 
     cnn.cpu().eval()
     cls_path.parent.mkdir(parents=True, exist_ok=True)
@@ -654,6 +776,8 @@ def train_and_reload_from_samples(
     epochs_classifier: int = 24,
     bearer_token: Optional[str] = None,
     local_dataset_dir: Optional[str] = None,
+    progress_cb: Optional[Callable[..., None]] = None,
+    lock_held: bool = False,
 ) -> TrainResponse:
     merged = list(samples)
     if local_dataset_dir and local_dataset_dir.strip():
@@ -662,8 +786,11 @@ def train_and_reload_from_samples(
     if not merged:
         raise ValueError("No verified samples found in Supabase or local folder yet.")
 
-    if not _TRAIN_LOCK.acquire(blocking=False):
-        raise RuntimeError("A model training job is already running on this server. Please wait for it to finish.")
+    acquired_here = False
+    if not lock_held:
+        if not _TRAIN_LOCK.acquire(blocking=False):
+            raise RuntimeError("A model training job is already running on this server. Please wait for it to finish.")
+        acquired_here = True
 
     try:
         server_root = Path(__file__).resolve().parent.parent
@@ -683,13 +810,31 @@ def train_and_reload_from_samples(
                 cls_path=cls_path,
                 epochs_detector=epochs_detector,
                 epochs_classifier=epochs_classifier,
+                progress_cb=progress_cb,
             )
         else:
             backend_name = "morpho-onnx-ensemble"
+            if progress_cb:
+                progress_cb(
+                    stage="classifier",
+                    stage_label="Training Morphological ONNX Ensemble…",
+                    detail="PyTorch stack not installed — using morphological fallback",
+                    progress=0.60,
+                )
             classes, per_genus_counts, crop_count, val_acc = _train_morpho_fallback(
                 samples=merged,
                 det_path=det_path,
                 cls_path=cls_path,
+            )
+
+        if progress_cb:
+            progress_cb(
+                stage="exporting",
+                stage_label="Hot-reloading ONNX models…",
+                detail="Updating live server inference engine",
+                progress=0.98,
+                current_epoch=None,
+                total_epochs=None,
             )
 
         new_version = _next_semver(engine.active_version)
@@ -742,4 +887,90 @@ def train_and_reload_from_samples(
             classifier_engine=engine.classifier_mode,
         )
     finally:
-        _TRAIN_LOCK.release()
+        if acquired_here:
+            _TRAIN_LOCK.release()
+
+
+def start_background_training(
+    supabase_url: str,
+    apikey: str,
+    bearer_token: Optional[str],
+    epochs_detector: int = 12,
+    epochs_classifier: int = 24,
+    local_dataset_dir: Optional[str] = None,
+) -> TrainStatusResponse:
+    if not _TRAIN_LOCK.acquire(blocking=False):
+        return get_train_status()
+
+    started_at = time.monotonic()
+    job_id = str(uuid.uuid4())
+    _set_job_state(
+        job_id=job_id,
+        state="running",
+        stage="downloading",
+        stage_label="Starting training job…",
+        detail="Preparing to fetch verified slides",
+        progress=0.01,
+        current_epoch=None,
+        total_epochs=None,
+        started_at=started_at,
+        elapsed_seconds=0.0,
+        error=None,
+        result=None,
+    )
+
+    def _worker() -> None:
+        try:
+            samples = (
+                fetch_supabase_verified_samples(
+                    supabase_url,
+                    apikey,
+                    bearer_token,
+                    progress_cb=_set_job_state,
+                )
+                if bearer_token
+                else []
+            )
+            res = train_and_reload_from_samples(
+                samples=samples,
+                epochs_detector=epochs_detector,
+                epochs_classifier=epochs_classifier,
+                bearer_token=bearer_token,
+                local_dataset_dir=local_dataset_dir,
+                progress_cb=_set_job_state,
+                lock_held=True,
+            )
+            elapsed = round(max(0.0, time.monotonic() - started_at), 1)
+            _set_job_state(
+                state="completed",
+                stage="completed",
+                stage_label=f"Model v{res.model_version} trained & hot-reloaded",
+                detail=f"{res.sample_count} slides · {res.crop_count} crops · Val accuracy {res.classifier_val_accuracy * 100:.1f}%",
+                progress=1.0,
+                current_epoch=None,
+                total_epochs=None,
+                started_at=None,
+                elapsed_seconds=elapsed,
+                error=None,
+                result=res,
+            )
+        except Exception as exc:
+            elapsed = round(max(0.0, time.monotonic() - started_at), 1)
+            _set_job_state(
+                state="failed",
+                stage="failed",
+                stage_label="Training failed",
+                detail=None,
+                progress=0.0,
+                current_epoch=None,
+                total_epochs=None,
+                started_at=None,
+                elapsed_seconds=elapsed,
+                error=str(exc),
+                result=None,
+            )
+        finally:
+            _TRAIN_LOCK.release()
+
+    threading.Thread(target=_worker, name=f"kheryne-train-{job_id[:8]}", daemon=True).start()
+    return get_train_status()

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kheryne/core/data/ml_server_client.dart';
 import 'package:kheryne/core/data/training_repository.dart';
 import 'package:kheryne/core/layout/form_factor.dart';
 import 'package:kheryne/core/models/models.dart';
@@ -10,6 +11,7 @@ import 'package:kheryne/core/widgets/widgets.dart';
 import 'package:kheryne/features/identify/identification_screen.dart';
 import 'package:kheryne/features/identify/identify_controller.dart';
 import 'package:kheryne/features/training/batch_review_view.dart';
+import 'package:kheryne/features/training/training_job_controller.dart';
 import 'package:kheryne/features/training/training_screen.dart';
 import 'package:kheryne/features/training/verified_genus_gallery_screen.dart';
 import 'package:kheryne/mock/genera.dart';
@@ -388,4 +390,41 @@ void main() {
     expect(find.text('Editing unlocked'), findsOneWidget);
     expect(find.text('Save Changes'), findsOneWidget);
   });
+
+  testWidgets('dataset stats shows live stage, epoch, and elapsed timer while training runs in background', (tester) async {
+    await pumpApp(
+      tester,
+      '/tools/training',
+      desktop: true,
+      overrides: [
+        trainingJobProvider.overrideWith(_FakeRunningTrainingJob.new),
+      ],
+    );
+
+    await tester.tap(find.text('Dataset stats'));
+    await settle(tester);
+
+    expect(find.text('Stage 2/2 · Genus Classifier (Epoch 12/24)'), findsOneWidget);
+    expect(find.text('78% · 4m 18s'), findsOneWidget);
+    expect(find.text('Validation accuracy: 96.4%'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+  });
+}
+
+class _FakeRunningTrainingJob extends TrainingJobController {
+  @override
+  MlTrainStatus build() => const MlTrainStatus(
+        jobId: 'job-1',
+        state: 'running',
+        stage: 'classifier',
+        stageLabel: 'Stage 2/2 · Genus Classifier (Epoch 12/24)',
+        detail: 'Validation accuracy: 96.4%',
+        progress: 0.78,
+        currentEpoch: 12,
+        totalEpochs: 24,
+        elapsedSeconds: 258,
+      );
+
+  @override
+  Future<void> syncFromServer() async {}
 }

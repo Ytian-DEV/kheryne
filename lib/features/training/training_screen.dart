@@ -19,6 +19,7 @@ import '../../core/widgets/widgets.dart';
 import '../auth/auth_controller.dart';
 import 'batch_review_view.dart';
 import 'genus_picker_sheet.dart';
+import 'training_job_controller.dart';
 import 'verified_genus_gallery_screen.dart';
 
 const _labImageGroup = XTypeGroup(
@@ -891,10 +892,15 @@ class _DatasetBalanceView extends ConsumerStatefulWidget {
 }
 
 class _DatasetBalanceViewState extends ConsumerState<_DatasetBalanceView> {
-  bool _training = false;
-  MlTrainResult? _lastTrain;
-  String? _trainError;
   String? _localDatasetDir;
+
+  @override
+  void initState() {
+    super.initState();
+    Future.microtask(() {
+      if (mounted) ref.read(trainingJobProvider.notifier).syncFromServer();
+    });
+  }
 
   Future<void> _pickLocalTrainingFolder() async {
     final dir = await getDirectoryPath(confirmButtonText: 'Use folder for training');
@@ -903,44 +909,24 @@ class _DatasetBalanceViewState extends ConsumerState<_DatasetBalanceView> {
     }
   }
 
-  Future<void> _runTraining() async {
-    setState(() {
-      _training = true;
-      _trainError = null;
-    });
-    try {
-      final res = await ref.read(mlServerClientProvider).trainModels(
-            localDatasetDir: _localDatasetDir,
-          );
-      final now = ref.read(clockProvider)();
-      ref.read(settingsProvider.notifier).update(
-            (s) => s.copyWith(
-              modelVersion: res.modelVersion,
-              modelSizeMb: double.parse((res.detectorSizeMb + res.classifierSizeMb).toStringAsFixed(1)),
-              lastModelCheckAt: now,
-            ),
-          );
-      ref.invalidate(mlHealthProvider);
-      ref.invalidate(trainingSummaryProvider);
-      if (mounted) {
-        setState(() => _lastTrain = res);
-        showToast(context, 'Trained & hot-reloaded AI model v${res.modelVersion}!');
-      }
-    } catch (e) {
-      if (mounted) setState(() => _trainError = e.toString());
-    } finally {
-      if (mounted) setState(() => _training = false);
-    }
-  }
+  Future<void> _runTraining() =>
+      ref.read(trainingJobProvider.notifier).start(localDatasetDir: _localDatasetDir);
 
   @override
   Widget build(BuildContext context) {
     final summaryAsync = ref.watch(trainingSummaryProvider);
     final healthAsync = ref.watch(mlHealthProvider);
+    final job = ref.watch(trainingJobProvider);
     final isCurator = ref.watch(authProvider).isScientistOrOwner;
     final genera = ref.watch(referenceRepositoryProvider).targetGenera;
     final t = context.t;
     final k = context.k;
+
+    ref.listen<MlTrainStatus>(trainingJobProvider, (prev, next) {
+      if (prev != null && prev.isRunning && next.isCompleted && next.result != null && mounted) {
+        showToast(context, 'Trained & hot-reloaded AI model v${next.result!.modelVersion}!');
+      }
+    });
 
     return Padding(
       padding: const EdgeInsets.only(top: KSpace.s16),
@@ -995,20 +981,24 @@ class _DatasetBalanceViewState extends ConsumerState<_DatasetBalanceView> {
                       ],
                     ),
                   ),
-                  if (_lastTrain != null) ...[
+                  if (job.isRunning) ...[
+                    const SizedBox(height: KSpace.s12),
+                    _LiveTrainingProgressCard(job: job),
+                  ],
+                  if (job.isCompleted && job.result != null) ...[
                     const SizedBox(height: KSpace.s12),
                     StatusBanner(
-                      title: 'Model v${_lastTrain!.modelVersion} (${_lastTrain!.trainingBackend}) trained & hot-reloaded',
+                      title: 'Model v${job.result!.modelVersion} (${job.result!.trainingBackend}) trained & hot-reloaded',
                       message:
-                          'Trained on ${_lastTrain!.sampleCount} slides (${_lastTrain!.cropCount} crops) · Validation accuracy: ${(_lastTrain!.valAccuracy * 100).toStringAsFixed(1)}%',
+                          'Trained on ${job.result!.sampleCount} slides (${job.result!.cropCount} crops) · Validation accuracy: ${(job.result!.valAccuracy * 100).toStringAsFixed(1)}%${job.elapsedSeconds > 0 ? ' · ${_formatElapsedSeconds(job.elapsedSeconds)}' : ''}',
                       tone: BannerTone.success,
                     ),
                   ],
-                  if (_trainError != null) ...[
+                  if (job.isFailed && job.error != null) ...[
                     const SizedBox(height: KSpace.s12),
                     StatusBanner(
                       title: 'Could not run training',
-                      message: _trainError,
+                      message: job.error,
                       tone: BannerTone.error,
                     ),
                   ],
@@ -1028,19 +1018,19 @@ class _DatasetBalanceViewState extends ConsumerState<_DatasetBalanceView> {
                                   onPressed: () => setState(() => _localDatasetDir = null),
                                 )
                               : null,
-                          onTap: _training ? null : _pickLocalTrainingFolder,
+                          onTap: job.isRunning ? null : _pickLocalTrainingFolder,
                         ),
                       ],
                     ),
                     const SizedBox(height: KSpace.s12),
                     KButton(
-                      label: _training
-                          ? 'Training YOLOv8 + Genus Classifier…'
+                      label: job.isRunning
+                          ? 'Training in background (${(job.progress * 100).round()}%)…'
                           : 'Train & Reload AI Model (${summary.totalVerified} cloud slides${_localDatasetDir != null ? ' + local folder' : ''})',
                       icon: KIcons.cpu,
                       expand: true,
-                      loading: _training,
-                      onPressed: (_training || (summary.totalVerified == 0 && _localDatasetDir == null))
+                      loading: job.isRunning,
+                      onPressed: (job.isRunning || (summary.totalVerified == 0 && _localDatasetDir == null))
                           ? null
                           : _runTraining,
                     ),
@@ -1123,6 +1113,107 @@ class _DatasetBalanceViewState extends ConsumerState<_DatasetBalanceView> {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+String _formatElapsedSeconds(double seconds) {
+  final total = seconds.round().clamp(0, 86400);
+  final m = total ~/ 60;
+  final s = total % 60;
+  if (m == 0) return '${s}s';
+  return '${m}m ${s.toString().padLeft(2, '0')}s';
+}
+
+class _LiveTrainingProgressCard extends StatelessWidget {
+  const _LiveTrainingProgressCard({required this.job});
+  final MlTrainStatus job;
+
+  static const _stages = [
+    ('downloading', 'Download'),
+    ('preparing', 'Prepare'),
+    ('detector', 'YOLOv8'),
+    ('classifier', 'Classifier'),
+    ('exporting', 'Export'),
+  ];
+
+  int _stageOrder(String s) {
+    final idx = _stages.indexWhere((e) => e.$1 == s);
+    return idx < 0 ? 0 : idx;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final k = context.k;
+    final t = context.t;
+    final activeIdx = _stageOrder(job.stage);
+    final pct = (job.progress * 100).round();
+
+    return Container(
+      padding: const EdgeInsets.all(KSpace.s12),
+      decoration: BoxDecoration(
+        color: k.background,
+        borderRadius: KRadius.cardAll,
+        border: Border.all(color: k.primary.withValues(alpha: 0.4)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(child: Text(job.stageLabel, style: t.subhead)),
+              Text(
+                '$pct% · ${_formatElapsedSeconds(job.elapsedSeconds)}',
+                style: t.captionStrong.copyWith(fontFeatures: KType.tabular, color: k.primary),
+              ),
+            ],
+          ),
+          const SizedBox(height: KSpace.s8),
+          ClipRRect(
+            borderRadius: KRadius.pill,
+            child: LinearProgressIndicator(
+              value: job.progress.clamp(0.02, 1.0),
+              minHeight: 6,
+              color: k.primary,
+              backgroundColor: k.container,
+            ),
+          ),
+          const SizedBox(height: KSpace.s12),
+          Wrap(
+            spacing: KSpace.s12,
+            runSpacing: KSpace.s4,
+            children: [
+              for (var i = 0; i < _stages.length; i++)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      i < activeIdx
+                          ? KIcons.checkCircle
+                          : (i == activeIdx ? KIcons.cpu : KIcons.pending),
+                      size: 14,
+                      color: i < activeIdx
+                          ? k.success
+                          : (i == activeIdx ? k.primary : k.textSecondary),
+                    ),
+                    const SizedBox(width: KSpace.s4),
+                    Text(
+                      _stages[i].$2,
+                      style: t.micro.copyWith(
+                        color: i <= activeIdx ? k.text : k.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+            ],
+          ),
+          const SizedBox(height: KSpace.s8),
+          Text(
+            job.detail ?? 'Training runs in the background — you can switch tabs safely.',
+            style: t.caption,
+          ),
+        ],
       ),
     );
   }
