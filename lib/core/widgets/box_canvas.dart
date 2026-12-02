@@ -38,6 +38,8 @@ class BoxCanvas extends StatefulWidget {
     this.minScale = 1,
     this.maxScale = 8,
     this.imageOverride,
+    this.allowEditAllBoxes = false,
+    this.readOnly = false,
   });
 
   final Specimen specimen;
@@ -62,6 +64,12 @@ class BoxCanvas extends StatefulWidget {
 
   /// Replaces the micrograph (e.g. a live frame).
   final Widget? imageOverride;
+
+  /// When true (Scientist curation & protected edit mode), any selected box can be moved/resized.
+  final bool allowEditAllBoxes;
+
+  /// When true (Verified Gallery default read-only mode), disables box creation, moving, and resizing.
+  final bool readOnly;
 
   @override
   State<BoxCanvas> createState() => BoxCanvasState();
@@ -171,6 +179,12 @@ class BoxCanvasState extends State<BoxCanvas> {
     return -1;
   }
 
+  bool _isBoxEditable(Detection d) {
+    if (widget.readOnly) return false;
+    if (widget.allowEditAllBoxes) return true;
+    return d.kind == BoxKind.user || d.kind == BoxKind.possible;
+  }
+
   void _onDown(PointerDownEvent e) {
     _pointers++;
     if (_pointers > 1) {
@@ -193,7 +207,7 @@ class BoxCanvasState extends State<BoxCanvas> {
       _mode = _Mode.none;
       return;
     }
-    final selected = widget.detections.where((d) => d.id == widget.selectedId && d.kind == BoxKind.user).firstOrNull;
+    final selected = widget.detections.where((d) => d.id == widget.selectedId && _isBoxEditable(d)).firstOrNull;
     if (selected != null) {
       final c = _hitCorner(selected, e.localPosition);
       if (c >= 0) {
@@ -204,7 +218,7 @@ class BoxCanvasState extends State<BoxCanvas> {
     }
     final hit = _hit(e.localPosition);
     if (hit != null) {
-      if (hit.kind == BoxKind.user && hit.id == widget.selectedId) {
+      if (_isBoxEditable(hit) && hit.id == widget.selectedId) {
         _start(_Mode.move, hit);
       } else {
         _mode = _Mode.tap;
@@ -212,7 +226,7 @@ class BoxCanvasState extends State<BoxCanvas> {
       }
       return;
     }
-    if (widget.tool == CanvasTool.draw) {
+    if (!widget.readOnly && widget.tool == CanvasTool.draw) {
       _mode = _Mode.draw;
       setState(() {
         _interacting = true;
@@ -272,6 +286,12 @@ class BoxCanvasState extends State<BoxCanvas> {
         final r = _draft;
         if (r != null && r.width > 0.03 && r.height > 0.03) widget.onCreate?.call(r);
       case _Mode.move:
+        if ((e.localPosition - _downAt).distance <= 6 && _activeId != null) {
+          final d = widget.detections.firstWhere((d) => d.id == _activeId);
+          widget.onBoxTap?.call(d, toViewport(d.rect));
+        } else if (_working != null && _activeId != null) {
+          widget.onChange?.call(_activeId!, _working!);
+        }
       case _Mode.resize:
         if (_working != null && _activeId != null) widget.onChange?.call(_activeId!, _working!);
       case _Mode.tap:
@@ -381,7 +401,12 @@ class BoxCanvasState extends State<BoxCanvas> {
     final r = toViewport(d.rect);
     return Positioned.fromRect(
       rect: r,
-      child: DetectionBox(detection: d, selected: selected, longLabel: widget.longLabels),
+      child: DetectionBox(
+        detection: d,
+        selected: selected,
+        longLabel: widget.longLabels,
+        showHandles: _isBoxEditable(d),
+      ),
     );
   }
 }

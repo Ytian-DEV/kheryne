@@ -190,8 +190,11 @@ class MlServerClient {
       throw MlModelUnavailableException('ML server returned status ${streamed.statusCode} while checking box.');
     }
     final body = jsonDecode(await streamed.stream.bytesToString()) as Map<String, dynamic>;
+    final status = body['status'] as String?;
+    final isNematode = body['is_nematode'] as bool? ?? (status == 'nematode');
     return BoxCheckResult(
-      isNematode: body['is_nematode'] as bool? ?? false,
+      isNematode: isNematode,
+      isPossibleNematode: !isNematode && status == 'possible_nematode',
       confidence: (body['confidence'] as num? ?? 0.80).toDouble(),
       reason: body['reason'] as String?,
     );

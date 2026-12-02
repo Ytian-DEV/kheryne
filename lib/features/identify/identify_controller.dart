@@ -148,11 +148,19 @@ class IdentifyController extends Notifier<IdentifyState> {
       final current = state.detections.where((d) => d.id == id).firstOrNull;
       if (current == null) return;
       Haptics.light();
-      state = state.copyWith(clearStatus: true);
+      final nextKind = res.isNematode
+          ? BoxKind.confirmed
+          : (res.isPossibleNematode ? BoxKind.possible : BoxKind.rejected);
+      state = state.copyWith(
+        statusMessage: res.isPossibleNematode
+            ? 'Possible Nematode: full analysis cannot run automatically because a clearer, complete head-to-tail view is needed.'
+            : null,
+        clearStatus: !res.isPossibleNematode,
+      );
       _replace(Detection(
         id: current.id,
         rect: current.rect,
-        kind: res.isNematode ? BoxKind.confirmed : BoxKind.rejected,
+        kind: nextKind,
         confidence: res.confidence,
         rejectReason: res.reason,
       ));

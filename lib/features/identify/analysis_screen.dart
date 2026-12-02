@@ -9,6 +9,7 @@ import '../../core/providers.dart';
 import '../../core/router/routes.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
+import 'identify_controller.dart';
 
 /// Analysis in progress: live step list, cancel.
 class AnalysisScreen extends ConsumerStatefulWidget {
@@ -52,7 +53,10 @@ class _AnalysisScreenState extends ConsumerState<AnalysisScreen> {
     try {
       final s = await repo.specimen(widget.specimenId);
       if (s == null) throw StateError('Specimen image not found.');
-      final dets = ref.read(localCacheProvider).getDetections(s.id) ?? await repo.detect(s);
+      final liveDets = ref.read(identifyControllerProvider(s.id)).detections;
+      final dets = liveDets.isNotEmpty
+          ? liveDets
+          : (ref.read(localCacheProvider).getDetections(s.id) ?? await repo.detect(s));
       final d = dets.where((d) => d.id == widget.detectionId).firstOrNull ??
           Detection(
             id: widget.detectionId,

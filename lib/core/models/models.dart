@@ -234,6 +234,9 @@ enum BoxKind {
   /// Drawn by the user, not yet checked (purple).
   user,
 
+  /// Partial / incomplete morphological nematode match requiring full head-to-tail view (amber).
+  possible,
+
   /// Checked and confirmed as a plant-parasitic nematode (green).
   confirmed,
 
@@ -276,12 +279,17 @@ class Detection {
 
 @immutable
 class BoxCheckResult {
-  const BoxCheckResult({required this.isNematode, required this.confidence, this.reason});
+  const BoxCheckResult({
+    required this.isNematode,
+    required this.confidence,
+    this.isPossibleNematode = false,
+    this.reason,
+  });
   final bool isNematode;
+  final bool isPossibleNematode;
   final double confidence;
 
-  /// When not a nematode: "Debris", "Root tissue", "Fungal hyphae" or
-  /// "Free-living nematode (no stylet)".
+  /// When not a nematode or partial: reason or guidance text.
   final String? reason;
 }
 
@@ -350,6 +358,7 @@ class Report {
     this.sampleCode,
     this.inferenceSource = 'on_device',
     this.synced = true,
+    this.partialView = false,
   });
 
   final String id;
@@ -368,21 +377,26 @@ class Report {
   final String inferenceSource;
   final bool synced;
 
+  /// True when scientist overrode a "Possible Nematode" partial/incomplete view warning.
+  final bool partialView;
+
   String get genus => classification.genus.name;
 
   Report copyWith({
     Specimen? specimen,
+    Detection? detection,
     String? notes,
     Morphometrics? morphometrics,
     String? crop,
     String? sampleCode,
     String? inferenceSource,
     bool? synced,
+    bool? partialView,
   }) =>
       Report(
         id: id,
         specimen: specimen ?? this.specimen,
-        detection: detection,
+        detection: detection ?? this.detection,
         classification: classification,
         traits: traits,
         regions: regions,
@@ -393,6 +407,7 @@ class Report {
         sampleCode: sampleCode ?? this.sampleCode,
         inferenceSource: inferenceSource ?? this.inferenceSource,
         synced: synced ?? this.synced,
+        partialView: partialView ?? this.partialView,
       );
 }
 

@@ -32,6 +32,7 @@ class DetectResponse(BaseModel):
 
 class BoxCheckResponse(BaseModel):
     is_nematode: bool
+    status: Literal["nematode", "possible_nematode", "not_nematode"] = "not_nematode"
     confidence: float
     reason: Optional[str] = None
     engine: str

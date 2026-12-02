@@ -9,6 +9,7 @@ extension BoxKindStyle on BoxKind {
   Color color(KheryneColors k) => switch (this) {
         BoxKind.ai => k.accent,
         BoxKind.user => k.userBox,
+        BoxKind.possible => k.warning,
         BoxKind.confirmed => k.success,
         BoxKind.rejected => k.notNematode,
       };
@@ -19,6 +20,7 @@ String boxLabel(Detection d, {bool long = false}) {
   return switch (d.kind) {
     BoxKind.ai => long ? 'Candidate ${percent(d.confidence ?? 0)}' : percent(d.confidence ?? 0),
     BoxKind.user => 'Marked by you',
+    BoxKind.possible => 'Possible Nematode',
     BoxKind.confirmed => 'Nematode',
     BoxKind.rejected => 'Not a nematode',
   };
@@ -27,6 +29,7 @@ String boxLabel(Detection d, {bool long = false}) {
 String boxSemantics(Detection d) => switch (d.kind) {
       BoxKind.ai => 'Candidate nematode, ${percent(d.confidence ?? 0)} confidence',
       BoxKind.user => 'Box you drew, not checked yet',
+      BoxKind.possible => 'Possible nematode, clearer complete head-to-tail view needed',
       BoxKind.confirmed => 'Confirmed nematode',
       BoxKind.rejected => 'Not a nematode${d.rejectReason != null ? ': ${d.rejectReason}' : ''}',
     };
@@ -55,6 +58,7 @@ class DetectionBox extends StatelessWidget {
         ? null
         : switch (detection.kind) {
             BoxKind.confirmed => KIcons.check,
+            BoxKind.possible => KIcons.warning,
             BoxKind.rejected => KIcons.close,
             _ => null,
           };
@@ -106,7 +110,7 @@ class DetectionBox extends StatelessWidget {
             ),
           ),
         ),
-        if (selected && showHandles && detection.kind == BoxKind.user)
+        if (selected && showHandles)
           for (final a in const [Alignment.topLeft, Alignment.topRight, Alignment.bottomLeft, Alignment.bottomRight])
             Positioned.fill(
               child: Align(

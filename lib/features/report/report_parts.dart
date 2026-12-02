@@ -149,7 +149,21 @@ class ReportHeadline extends StatelessWidget {
           ])),
         ),
         const SizedBox(height: KSpace.s8),
-        Row(children: [ConfidencePill(c.confidence)]),
+        Wrap(
+          spacing: KSpace.s8,
+          runSpacing: KSpace.s4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            ConfidencePill(c.confidence),
+            if (report.partialView)
+              StatusChip(
+                label: 'Partial view · low confidence',
+                icon: KIcons.warning,
+                color: k.warning,
+                filled: true,
+              ),
+          ],
+        ),
         const SizedBox(height: KSpace.s8),
         Text('Based on: $basis.', style: t.callout.copyWith(color: k.textSecondary)),
       ],

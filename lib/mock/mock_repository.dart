@@ -204,8 +204,16 @@ class MockIdentificationRepository implements IdentificationRepository {
         best = w;
       }
     }
-    if (best != null && best.isNematode && bestCover > 0.35) {
+    if (best != null && best.isNematode && bestCover > 0.55) {
       return BoxCheckResult(isNematode: true, confidence: 0.8 + bestCover * 0.15);
+    }
+    if (best != null && best.isNematode && bestCover >= 0.08) {
+      return const BoxCheckResult(
+        isNematode: false,
+        isPossibleNematode: true,
+        confidence: 0.58,
+        reason: 'Partial nematode structure — complete head-to-tail view needed.',
+      );
     }
     const reasons = ['Debris', 'Root tissue', 'Fungal hyphae', 'Free-living nematode (no stylet)'];
     final reason = best != null && !best.isNematode
@@ -232,15 +240,17 @@ class MockIdentificationRepository implements IdentificationRepository {
     }
     final idx = int.tryParse(detection.id.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0;
     final pick = philippineGenera[(specimen.seed + idx * 5) % philippineGenera.length];
-    final conf = 0.55 + ((specimen.seed * 31 + idx * 17) % 40) / 100;
-    final report = buildReport(
+    final isPartial = detection.kind == BoxKind.possible;
+    final conf = isPartial ? 0.48 : (0.55 + ((specimen.seed * 31 + idx * 17) % 40) / 100);
+    final baseReport = buildReport(
       id: 'r-${specimen.seed}-${detection.id}',
       specimen: specimen,
-      detection: detection,
+      detection: isPartial ? detection.copyWith(kind: BoxKind.user) : detection,
       genus: pick.name,
       genusConfidence: conf,
       createdAt: now(),
     );
+    final report = isPartial ? baseReport.copyWith(partialView: true) : baseReport;
     yield AnalysisProgress(AnalysisStage.done, 1, report: report);
   }
 

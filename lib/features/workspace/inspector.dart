@@ -8,6 +8,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../identify/box_actions.dart';
 import '../identify/identify_controller.dart';
+import '../identify/possible_nematode_dialog.dart';
 import '../report/report_parts.dart';
 import '../scan/adjust_panel.dart';
 import '../scan/filters.dart';
@@ -129,9 +130,14 @@ class _Detections extends ConsumerWidget {
                 for (final d in st.detections)
                   KListRow(
                     title: boxLabel(d, long: true),
-                    subtitle: d.kind == BoxKind.rejected ? d.rejectReason : (d.id.startsWith('u') ? 'Drawn by you' : 'Found by Kheryne'),
+                    subtitle: switch (d.kind) {
+                      BoxKind.possible => d.rejectReason ?? 'Complete head-to-tail view needed',
+                      BoxKind.rejected => d.rejectReason,
+                      _ => d.id.startsWith('u') ? 'Drawn by you' : 'Found by Kheryne',
+                    },
                     leading: switch (d.kind) {
                       BoxKind.confirmed => KIcons.checkCircle,
+                      BoxKind.possible => KIcons.warning,
                       BoxKind.rejected => KIcons.xCircle,
                       BoxKind.user => KIcons.drawBox,
                       BoxKind.ai => KIcons.crosshair,
@@ -146,10 +152,34 @@ class _Detections extends ConsumerWidget {
           ),
         const SizedBox(height: KSpace.s12),
         if (st.selected != null) ...[
+          if (st.selected!.kind == BoxKind.possible) ...[
+            const StatusBanner(
+              title: 'Possible Nematode',
+              message:
+                  'Full analysis cannot run automatically because a clearer, complete head-to-tail view is needed.',
+              tone: BannerTone.warning,
+            ),
+            const SizedBox(height: KSpace.s8),
+          ],
           for (final a in boxActions(
             st.selected!,
             onCheck: () => c.check(st.selected!.id),
-            onAnalyze: () => ref.read(workspaceProvider.notifier).analyze(specimen, st.selected!),
+            onAnalyze: () async {
+              final sel = st.selected!;
+              if (sel.kind == BoxKind.possible) {
+                final action = await showPossibleNematodeOverrideDialog(context);
+                if (!context.mounted) return;
+                if (action == PossibleNematodeAction.uploadBetterImage) {
+                  final better = await pickBetterMicrographFile(context, ref);
+                  if (better != null) {
+                    ref.read(workspaceProvider.notifier).select(better.id);
+                  }
+                  return;
+                }
+                if (action != PossibleNematodeAction.proceedAnyway) return;
+              }
+              await ref.read(workspaceProvider.notifier).analyze(specimen, sel);
+            },
             onRemove: () => c.remove(st.selected!.id),
           ))
             Padding(
@@ -265,6 +295,15 @@ class _ReportTab extends ConsumerWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         ReportHeadline(report: report, large: false),
+        if (report.partialView) ...[
+          const SizedBox(height: KSpace.s12),
+          const StatusBanner(
+            title: 'Partial nematode view · Scientist override',
+            message:
+                'Analyzed without a complete head-to-tail view. Upload a clearer full-length specimen to confirm genus-level traits.',
+            tone: BannerTone.warning,
+          ),
+        ],
         if (report.classification.isUncertain) ...[
           const SizedBox(height: KSpace.s12),
           UncertainCard(onOpenKey: () => context.pushTo(Routes.key(fromReport: report.id))),
