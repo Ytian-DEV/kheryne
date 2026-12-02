@@ -27,6 +27,11 @@ List<BoxAction> boxActions(
         BoxAction('Check if nematode', KIcons.checkCircle, onCheck, primary: true),
         BoxAction(d.kind == BoxKind.user ? 'Delete box' : 'Remove box', KIcons.trash, onRemove, destructive: true),
       ],
+    BoxKind.possible => [
+        BoxAction('Analyze anyway…', KIcons.warning, onAnalyze),
+        BoxAction('Check again', KIcons.retry, onCheck),
+        BoxAction('Remove box', KIcons.trash, onRemove, destructive: true),
+      ],
     BoxKind.confirmed => [
         BoxAction('Analyze nematode', KIcons.scan, onAnalyze, primary: true),
         BoxAction('Remove box', KIcons.trash, onRemove, destructive: true),
@@ -50,6 +55,7 @@ class BoxPopover extends StatelessWidget {
     final t = context.t;
     final header = switch (detection.kind) {
       BoxKind.rejected => 'Not a nematode${detection.rejectReason != null ? ' · ${detection.rejectReason}' : ''}',
+      BoxKind.possible => 'Possible Nematode · Full head-to-tail view needed',
       BoxKind.confirmed => 'Confirmed nematode',
       BoxKind.ai => 'Candidate · ${percent(detection.confidence ?? 0)}',
       BoxKind.user => 'Box you drew',

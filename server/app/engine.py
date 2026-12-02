@@ -1,6 +1,6 @@
 import json
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
@@ -268,6 +268,71 @@ class KheryneMLEngine:
             ]
         )
 
+    @staticmethod
+    def _inspect_crop_morphology(crop: np.ndarray) -> Dict[str, Any]:
+        """Evaluates whether a cropped ROI contains a complete worm, a truncated/partial worm segment, or debris."""
+        ch, cw = crop.shape[:2]
+        if ch < 8 or cw < 8:
+            return {"tubular": False, "border_cut": False, "continuity": 0.0, "elongation": 1.0}
+
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        ksize = max(15, (min(ch, cw) // 3) | 1)
+        illum = cv2.GaussianBlur(gray, (ksize, ksize), 0)
+        # Also compare against global crop median in case a tight box covers mostly dark worm body
+        bg_ref = np.maximum(illum, float(np.percentile(gray, 78)))
+        diff = np.clip(bg_ref - gray, 0.0, 255.0)
+        if float(diff.max()) <= 4.0:
+            return {"tubular": False, "border_cut": False, "continuity": 0.0, "elongation": 1.0}
+
+        norm_u8 = (diff / (float(np.percentile(diff, 99.0)) + 1e-5) * 255.0).clip(0, 255).astype(np.uint8)
+        _, raw_bin = cv2.threshold(norm_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        clean = cv2.morphologyEx(raw_bin, cv2.MORPH_OPEN, k_open, iterations=1)
+
+        fg_px = int(np.count_nonzero(clean))
+        fg_ratio = fg_px / float(max(1, ch * cw))
+        if fg_px < 20 or fg_ratio < 0.02 or fg_ratio > 0.78:
+            return {"tubular": False, "border_cut": False, "continuity": 0.0, "elongation": 1.0}
+
+        num_cc, labels, stats, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
+        if num_cc <= 1:
+            return {"tubular": False, "border_cut": False, "continuity": 0.0, "elongation": 1.0}
+
+        order_cc = sorted(range(1, num_cc), key=lambda i: int(stats[i, cv2.CC_STAT_AREA]), reverse=True)
+        main_idx = order_cc[0]
+        top2_area = sum(int(stats[i, cv2.CC_STAT_AREA]) for i in order_cc[:2])
+        continuity = float(top2_area) / float(max(fg_px, 1))
+
+        main_mask = (labels == main_idx).astype(np.uint8) * 255
+        contours, _ = cv2.findContours(main_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return {"tubular": False, "border_cut": False, "continuity": continuity, "elongation": 1.0}
+
+        cnt = max(contours, key=cv2.contourArea)
+        area = float(cv2.contourArea(cnt))
+        (_, _), (rw, rh), _ = cv2.minAreaRect(cnt)
+        elongation = max(rw, rh) / max(min(rw, rh), 1.0)
+        hull_area = max(float(cv2.contourArea(cv2.convexHull(cnt))), 1.0)
+        solidity = area / hull_area
+
+        # Count how strongly the main tubular body is sliced off by the crop borders
+        margin = max(2, int(min(ch, cw) * 0.025))
+        top_cut = int(np.count_nonzero(main_mask[:margin, :]))
+        bot_cut = int(np.count_nonzero(main_mask[ch - margin :, :]))
+        left_cut = int(np.count_nonzero(main_mask[:, :margin]))
+        right_cut = int(np.count_nonzero(main_mask[:, cw - margin :]))
+        min_cut_px = max(6, margin * 3)
+        cuts = sum(1 for c_px in (top_cut, bot_cut, left_cut, right_cut) if c_px >= min_cut_px)
+
+        tubular = continuity >= 0.42 and elongation >= 1.75 and not (elongation < 2.1 and solidity > 0.84)
+        return {
+            "tubular": tubular,
+            "border_cut": cuts >= 1,
+            "double_cut": cuts >= 2,
+            "continuity": continuity,
+            "elongation": elongation,
+        }
+
     def check_box(self, bgr: np.ndarray, rect: NormRect) -> BoxCheckResponse:
         crop = self._crop(bgr, rect)
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
@@ -278,70 +343,131 @@ class KheryneMLEngine:
         if std_contrast < 5.5 or edge_density < 0.0025:
             return BoxCheckResponse(
                 is_nematode=False,
+                status="not_nematode",
                 confidence=0.88,
                 reason="Empty slide / background",
                 engine=self.detector_mode,
             )
 
-        if self.detector_session is not None:
-            inp_shape = self.detector_session.get_inputs()[0].shape
-            if len(inp_shape) == 4:
-                yolo_boxes = self._run_yolo_4d_detector(bgr, conf_thresh=0.18)
-                best_ov = 0.0
-                best_sc = 0.0
-                ra = max(1e-6, (rect.right - rect.left) * (rect.bottom - rect.top))
-                for d in yolo_boxes:
-                    da = max(1e-6, (d.rect.right - d.rect.left) * (d.rect.bottom - d.rect.top))
-                    ix1, iy1 = max(rect.left, d.rect.left), max(rect.top, d.rect.top)
-                    ix2, iy2 = min(rect.right, d.rect.right), min(rect.bottom, d.rect.bottom)
-                    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-                    iou = inter / (ra + da - inter + 1e-6)
-                    if iou > best_ov:
-                        best_ov = iou
-                        best_sc = d.confidence
-                if best_ov >= 0.22:
-                    return BoxCheckResponse(
-                        is_nematode=True,
-                        confidence=min(0.99, round(max(0.75, best_sc), 2)),
-                        reason=None,
-                        engine=self.detector_mode,
-                    )
-                if yolo_boxes:
-                    return BoxCheckResponse(
-                        is_nematode=False,
-                        confidence=0.82,
-                        reason="Not a nematode / debris",
-                        engine=self.detector_mode,
-                    )
-            else:
-                feat = extract_morphological_features(crop, self._rect_aspect(bgr, rect))[None, :]
-                prob = float(self._score_detector_feature_batch(feat)[0])
-                if prob >= 0.44:
-                    return BoxCheckResponse(
-                        is_nematode=True,
-                        confidence=min(0.99, round(prob, 2)),
-                        reason=None,
-                        engine=self.detector_mode,
-                    )
-                return BoxCheckResponse(
-                    is_nematode=False,
-                    confidence=min(0.96, round(1.0 - prob, 2)),
-                    reason="Not a nematode / debris",
-                    engine=self.detector_mode,
-                )
-
         if edge_density > 0.45:
             return BoxCheckResponse(
                 is_nematode=False,
+                status="not_nematode",
                 confidence=0.79,
                 reason="Dense root tissue",
                 engine=self.detector_mode,
             )
-        conf = min(0.96, round(0.76 + min(std_contrast / 180.0, 0.18), 2))
+
+        morph = self._inspect_crop_morphology(crop)
+
+        # Gather whole-slide worm candidates (both YOLOv8 if loaded and illumination-invariant worm contours)
+        slide_worms: List[Tuple[NormRect, float]] = []
+        if self.detector_session is not None and len(self.detector_session.get_inputs()[0].shape) == 4:
+            for d in self._run_yolo_4d_detector(bgr, conf_thresh=0.18):
+                slide_worms.append((d.rect, d.confidence))
+        for l, t, r, b, sc in propose_nematode_regions(bgr, max_proposals=6):
+            slide_worms.append((NormRect(left=l, top=t, right=r, bottom=b), sc))
+
+        ra = max(1e-6, (rect.right - rect.left) * (rect.bottom - rect.top))
+        best_iou = 0.0
+        best_worm_cov = 0.0  # fraction of full worm covered by user's box
+        best_box_occ = 0.0   # fraction of user's box overlapping a full worm
+        best_sc = 0.0
+
+        for wr, wsc in slide_worms:
+            wa = max(1e-6, (wr.right - wr.left) * (wr.bottom - wr.top))
+            ix1, iy1 = max(rect.left, wr.left), max(rect.top, wr.top)
+            ix2, iy2 = min(rect.right, wr.right), min(rect.bottom, wr.bottom)
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            if inter <= 0.0:
+                continue
+            iou = inter / (ra + wa - inter + 1e-6)
+            w_cov = inter / wa
+            b_occ = inter / ra
+            if iou > best_iou:
+                best_iou = iou
+                best_sc = wsc
+            if w_cov > best_worm_cov:
+                best_worm_cov = w_cov
+            if b_occ > best_box_occ:
+                best_box_occ = b_occ
+
+        # Case 1: Box encloses a complete head-to-tail nematode on the slide
+        if (best_iou >= 0.45 or (best_worm_cov >= 0.70 and best_box_occ >= 0.22)) and not morph.get("double_cut", False):
+            return BoxCheckResponse(
+                is_nematode=True,
+                status="nematode",
+                confidence=min(0.99, round(max(0.78, best_sc), 2)),
+                reason=None,
+                engine=self.detector_mode,
+            )
+
+        # Case 2: Box captures a partial section of a real worm on the slide (e.g. head-only, mid-body, or tail-tip)
+        if (best_box_occ >= 0.14 or best_worm_cov >= 0.10) and best_worm_cov < 0.70 and morph["tubular"]:
+            return BoxCheckResponse(
+                is_nematode=False,
+                status="possible_nematode",
+                confidence=0.62,
+                reason="Partial nematode view — complete head-to-tail view needed for automatic analysis.",
+                engine=self.detector_mode,
+            )
+
+        # Case 3: Morphologically tubular nematode structure inside the crop, but truncated by the box border
+        if morph["tubular"] and morph["border_cut"]:
+            return BoxCheckResponse(
+                is_nematode=False,
+                status="possible_nematode",
+                confidence=0.58,
+                reason="Partial nematode view — worm body extends past box edge; full head-to-tail view needed.",
+                engine=self.detector_mode,
+            )
+
+        # Case 4: 2D feature ONNX detector if loaded
+        if self.detector_session is not None and len(self.detector_session.get_inputs()[0].shape) == 2:
+            feat = extract_morphological_features(crop, self._rect_aspect(bgr, rect))[None, :]
+            prob = float(self._score_detector_feature_batch(feat)[0])
+            if prob >= 0.55 and not morph["border_cut"]:
+                return BoxCheckResponse(
+                    is_nematode=True,
+                    status="nematode",
+                    confidence=min(0.99, round(prob, 2)),
+                    reason=None,
+                    engine=self.detector_mode,
+                )
+            if prob >= 0.32 or morph["tubular"]:
+                return BoxCheckResponse(
+                    is_nematode=False,
+                    status="possible_nematode",
+                    confidence=round(max(0.45, prob), 2),
+                    reason="Possible nematode — clearer, complete head-to-tail view needed.",
+                    engine=self.detector_mode,
+                )
+
+        # Case 5: Clean full tubular worm not caught by slide proposer vs scattered debris specks
+        if morph["tubular"] and not morph["border_cut"] and morph["elongation"] >= 2.2:
+            conf = min(0.92, round(0.74 + min(std_contrast / 180.0, 0.16), 2))
+            return BoxCheckResponse(
+                is_nematode=True,
+                status="nematode",
+                confidence=conf,
+                reason=None,
+                engine=self.detector_mode,
+            )
+
+        if morph["continuity"] >= 0.48 and morph["elongation"] >= 1.55:
+            return BoxCheckResponse(
+                is_nematode=False,
+                status="possible_nematode",
+                confidence=0.52,
+                reason="Possible nematode structure — clearer, complete head-to-tail view needed.",
+                engine=self.detector_mode,
+            )
+
         return BoxCheckResponse(
-            is_nematode=True,
-            confidence=conf,
-            reason=None,
+            is_nematode=False,
+            status="not_nematode",
+            confidence=0.84,
+            reason="Not a nematode / debris",
             engine=self.detector_mode,
         )
 

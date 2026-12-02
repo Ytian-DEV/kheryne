@@ -74,7 +74,10 @@ final referenceRepositoryProvider = Provider<ReferenceRepository>((ref) {
 });
 
 final trainingRepositoryProvider = Provider<TrainingDatasetRepository>((ref) {
-  return TrainingDatasetRepository(reference: ref.watch(referenceRepositoryProvider));
+  return TrainingDatasetRepository(
+    reference: ref.watch(referenceRepositoryProvider),
+    cache: ref.watch(localCacheProvider),
+  );
 });
 
 final mlServerClientProvider = Provider<MlServerClient>((ref) {

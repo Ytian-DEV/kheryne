@@ -238,16 +238,18 @@ Map<String, dynamic> reportToJson(Report r) => {
       'sample_code': r.sampleCode,
       'inference_source': r.inferenceSource,
       'synced': r.synced,
+      'partial_view': r.partialView,
     };
 
 Report reportFromJson(Map<String, dynamic> m) {
   final rawTraits = m['traits'] as List<dynamic>? ?? const <dynamic>[];
   final rawRegions = m['regions'] as Map<String, dynamic>? ?? const <String, dynamic>{};
   final rawMorpho = m['morphometrics'] as Map<String, dynamic>?;
+  final det = detectionFromJson(Map<String, dynamic>.from(m['detection'] as Map));
   return Report(
     id: m['id'] as String,
     specimen: specimenFromJson(Map<String, dynamic>.from(m['specimen'] as Map)),
-    detection: detectionFromJson(Map<String, dynamic>.from(m['detection'] as Map)),
+    detection: det,
     classification: classificationFromJson(Map<String, dynamic>.from(m['classification'] as Map)),
     traits: [
       for (final t in rawTraits) traitFromJson(Map<String, dynamic>.from(t as Map)),
@@ -263,6 +265,7 @@ Report reportFromJson(Map<String, dynamic> m) {
     sampleCode: m['sample_code'] as String?,
     inferenceSource: m['inference_source'] as String? ?? 'on_device',
     synced: m['synced'] as bool? ?? true,
+    partialView: (m['partial_view'] as bool?) ?? (det.kind == BoxKind.possible || det.kind == BoxKind.user),
   );
 }
 

@@ -13,6 +13,7 @@ import '../../core/router/routes.dart';
 import '../../core/theme/theme.dart';
 import '../../core/utils/format.dart';
 import '../../core/widgets/widgets.dart';
+import '../training/batch_review_view.dart';
 import 'batch_controller.dart';
 
 const _batchImageGroup = XTypeGroup(
@@ -22,14 +23,24 @@ const _batchImageGroup = XTypeGroup(
 
 const _batchExts = {'.jpg', '.jpeg', '.png', '.webp', '.tif', '.tiff'};
 
-/// Pick several images, watch the queue, then review a summary and export.
-class BatchScreen extends ConsumerWidget {
+/// Pick several images, review staged detections & labels, then watch the queue and export.
+class BatchScreen extends ConsumerStatefulWidget {
   const BatchScreen({super.key, this.embedded = false});
 
   /// Desktop sidebar branch (no back button).
   final bool embedded;
 
-  Future<void> _pick(BuildContext context, WidgetRef ref, {bool folder = false}) async {
+  @override
+  ConsumerState<BatchScreen> createState() => _BatchScreenState();
+}
+
+class _BatchScreenState extends ConsumerState<BatchScreen> {
+  bool _staging = false;
+  bool _cancelStage = false;
+  int _stagedDone = 0;
+  int _stagedTotal = 0;
+
+  Future<void> _pick({bool folder = false}) async {
     final hybrid = ref.read(hybridRepositoryProvider);
     if (hybrid == null) {
       final all = await ref.read(identificationRepositoryProvider).specimens();
@@ -38,7 +49,7 @@ class BatchScreen extends ConsumerWidget {
     }
 
     try {
-      final imported = <Specimen>[];
+      final inputs = <BatchFileInput>[];
       if (folder) {
         final dirPath = await getDirectoryPath(confirmButtonText: 'Select batch folder');
         if (dirPath == null) return;
@@ -49,38 +60,85 @@ class BatchScreen extends ConsumerWidget {
             .take(50)
             .toList();
         for (final f in entries) {
-          final bytes = await f.readAsBytes();
           final fileName = f.uri.pathSegments.isEmpty ? 'slide.jpg' : f.uri.pathSegments.last;
-          imported.add(
-            await hybrid.importImageBytes(
-              fileName: fileName,
-              bytes: bytes,
-              source: CaptureSource.batch,
-            ),
-          );
+          final dot = f.path.lastIndexOf('.');
+          final txtPath = dot >= 0 ? '${f.path.substring(0, dot)}.txt' : '${f.path}.txt';
+          inputs.add((
+            fileName: fileName,
+            bytes: await f.readAsBytes(),
+            parentFolder: null,
+            adjacentTxtPath: txtPath,
+          ));
         }
       } else {
         final files = await openFiles(acceptedTypeGroups: const [_batchImageGroup]);
         if (files.isEmpty) return;
         for (final f in files) {
-          final bytes = await f.readAsBytes();
-          imported.add(
-            await hybrid.importImageBytes(
-              fileName: f.name,
-              bytes: bytes,
-              source: CaptureSource.batch,
-            ),
-          );
+          final dot = f.path.lastIndexOf('.');
+          final txtPath = f.path.isNotEmpty
+              ? (dot >= 0 ? '${f.path.substring(0, dot)}.txt' : '${f.path}.txt')
+              : null;
+          inputs.add((
+            fileName: f.name,
+            bytes: await f.readAsBytes(),
+            parentFolder: null,
+            adjacentTxtPath: txtPath,
+          ));
         }
       }
-      if (imported.isEmpty) {
-        if (context.mounted) showToast(context, 'No supported microscope images found.');
+      if (inputs.isEmpty) {
+        if (mounted) showToast(context, 'No supported microscope images found.');
         return;
       }
-      ref.invalidate(specimensProvider);
-      ref.read(batchProvider.notifier).add(imported);
+
+      setState(() {
+        _staging = true;
+        _cancelStage = false;
+        _stagedDone = 0;
+        _stagedTotal = inputs.length;
+      });
+
+      final staged = await stageBatchFiles(
+        files: inputs,
+        allGenera: ref.read(referenceRepositoryProvider).allGenera,
+        defaultGenus: 'Meloidogyne',
+        objective: 40,
+        cache: ref.read(localCacheProvider),
+        mlClient: ref.read(mlServerClientProvider),
+        isOnline: ref.read(onlineProvider),
+        isCancelled: () => _cancelStage || !mounted,
+        onProgress: (done, total, _) {
+          if (!mounted) return;
+          setState(() {
+            _stagedDone = done;
+            _stagedTotal = total;
+          });
+        },
+      );
+
+      if (!mounted) return;
+      setState(() {
+        _staging = false;
+        _cancelStage = false;
+      });
+      if (staged.isEmpty) return;
+
+      final committed = await Navigator.of(context).push<List<Specimen>>(
+        MaterialPageRoute<List<Specimen>>(
+          builder: (_) => BatchImportReviewScreen(initialSlides: staged),
+        ),
+      );
+      if (committed != null && committed.isNotEmpty && mounted) {
+        ref.read(batchProvider.notifier).add(committed);
+      }
     } catch (_) {
-      if (context.mounted) showToast(context, 'Could not read the selected images.');
+      if (mounted) {
+        setState(() {
+          _staging = false;
+          _cancelStage = false;
+        });
+        showToast(context, 'Could not stage the selected images.');
+      }
     }
   }
 
@@ -119,11 +177,13 @@ class BatchScreen extends ConsumerWidget {
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final st = ref.watch(batchProvider);
     final desktop = FormFactor.of(context).isDesktop;
     final forced = ViewStateScope.of(context);
     final empty = st.isEmpty || forced == ViewState.empty;
+    final t = context.t;
+    final k = context.k;
 
     final actions = <Widget>[
       if (st.finished && forced != ViewState.empty) ...[
@@ -136,34 +196,70 @@ class BatchScreen extends ConsumerWidget {
       ],
     ];
 
+    Widget? headerWidget;
+    if (_staging) {
+      headerWidget = KCard(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Staging $_stagedDone / $_stagedTotal slides for scientist review (not saved yet)…',
+                    style: t.headline,
+                  ),
+                ),
+                KButton.secondary(
+                  label: 'Stop',
+                  icon: KIcons.close,
+                  size: KButtonSize.compact,
+                  onPressed: () => setState(() => _cancelStage = true),
+                ),
+              ],
+            ),
+            const SizedBox(height: KSpace.s8),
+            ClipRRect(
+              borderRadius: KRadius.pill,
+              child: LinearProgressIndicator(
+                value: _stagedTotal > 0 ? _stagedDone / _stagedTotal : null,
+                minHeight: 6,
+                color: k.accent,
+              ),
+            ),
+          ],
+        ),
+      );
+    } else if (!empty) {
+      headerWidget = _Progress(
+        st: st,
+        onStart: () => ref.read(batchProvider.notifier).start(),
+        onCancel: () => ref.read(batchProvider.notifier).cancel(),
+        onAdd: () => _pick(),
+        onClear: () => ref.read(batchProvider.notifier).clear(),
+        desktop: desktop,
+      );
+    }
+
     return LargeTitleScaffold(
       title: 'Batch analysis',
-      showBack: !embedded,
+      showBack: !widget.embedded,
       actions: actions,
       maxContentWidth: desktop ? null : 640,
-      header: empty
-          ? null
-          : _Progress(
-              st: st,
-              onStart: () => ref.read(batchProvider.notifier).start(),
-              onCancel: () => ref.read(batchProvider.notifier).cancel(),
-              onAdd: () => _pick(context, ref),
-              onClear: () => ref.read(batchProvider.notifier).clear(),
-              desktop: desktop,
-            ),
+      header: headerWidget,
       slivers: [
         if (empty)
           SliverToBoxAdapter(
             child: Padding(
               padding: const EdgeInsets.only(top: KSpace.s40),
               child: desktop
-                  ? _DesktopEmpty(onFiles: () => _pick(context, ref), onFolder: () => _pick(context, ref, folder: true))
+                  ? _DesktopEmpty(onFiles: () => _pick(), onFolder: () => _pick(folder: true))
                   : EmptyState(
                       art: LineArt.slides,
                       message: 'Analyze several slides at once.',
-                      detail: 'Kheryne finds the clearest nematode in each image and identifies it.',
+                      detail: 'Kheryne finds the clearest nematode in each image and lets you review detections & labels before saving.',
                       action: 'Choose images',
-                      onAction: () => _pick(context, ref),
+                      onAction: () => _pick(),
                     ),
             ),
           )

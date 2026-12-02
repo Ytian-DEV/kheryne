@@ -10,6 +10,7 @@ import '../../core/router/routes.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../identify/identify_controller.dart';
+import '../identify/possible_nematode_dialog.dart';
 import '../scan/filters.dart';
 import 'inspector.dart';
 import 'workspace_controller.dart';
@@ -40,25 +41,47 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
 
   IdentifyController? _ic(Specimen? s) => s == null ? null : ref.read(identifyControllerProvider(s.id).notifier);
 
-  void _identify(Specimen? s) {
+  Future<void> _analyzeBox(Specimen s, Detection d) async {
+    if (d.kind == BoxKind.possible) {
+      final action = await showPossibleNematodeOverrideDialog(context);
+      if (!mounted) return;
+      if (action == PossibleNematodeAction.uploadBetterImage) {
+        final better = await pickBetterMicrographFile(context, ref);
+        if (better != null && mounted) {
+          ref.read(workspaceProvider.notifier).importAll([better]);
+          ref.read(workspaceProvider.notifier).select(better.id);
+        }
+        return;
+      }
+      if (action != PossibleNematodeAction.proceedAnyway) return;
+    }
+    if (mounted) {
+      await ref.read(workspaceProvider.notifier).analyze(s, d);
+    }
+  }
+
+  Future<void> _identify(Specimen? s) async {
     if (s == null) return;
     final st = ref.read(identifyControllerProvider(s.id));
     final sel = st.selected;
     if (sel != null && sel.kind == BoxKind.confirmed) {
-      ref.read(workspaceProvider.notifier).analyze(s, sel);
+      await ref.read(workspaceProvider.notifier).analyze(s, sel);
+    } else if (sel != null && sel.kind == BoxKind.possible) {
+      await _analyzeBox(s, sel);
     } else if (sel != null && (sel.kind == BoxKind.ai || sel.kind == BoxKind.user)) {
-      _ic(s)!.check(sel.id);
+      await _ic(s)!.check(sel.id);
       ref.read(workspaceProvider.notifier).setTab(InspectorTab.detections);
     } else {
       final confirmed = st.detections.where((d) => d.kind == BoxKind.confirmed).firstOrNull;
       if (confirmed != null) {
         _ic(s)!.select(confirmed.id);
-        ref.read(workspaceProvider.notifier).analyze(s, confirmed);
+        await ref.read(workspaceProvider.notifier).analyze(s, confirmed);
         return;
       }
       for (final d in st.detections.where((d) => d.kind == BoxKind.ai || d.kind == BoxKind.user)) {
-        _ic(s)!.check(d.id);
+        await _ic(s)!.check(d.id);
       }
+      if (!mounted) return;
       ref.read(workspaceProvider.notifier).setTab(InspectorTab.detections);
       showToast(context, 'Checking candidates. Select a green box, then press Identify again.');
     }
@@ -79,6 +102,7 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
       items: [
         if (d.kind == BoxKind.confirmed) const PopupMenuItem(value: 'analyze', child: Text('Analyze nematode')),
+        if (d.kind == BoxKind.possible) const PopupMenuItem(value: 'analyze_possible', child: Text('Analyze anyway…')),
         if (d.kind != BoxKind.confirmed) const PopupMenuItem(value: 'check', child: Text('Check if nematode')),
         const PopupMenuItem(value: 'zoom', child: Text('Zoom to box')),
         const PopupMenuDivider(),
@@ -88,6 +112,8 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     switch (pick) {
       case 'analyze':
         ref.read(workspaceProvider.notifier).analyze(s, d);
+      case 'analyze_possible':
+        await _analyzeBox(s, d);
       case 'check':
         _ic(s)!.check(d.id);
       case 'zoom':

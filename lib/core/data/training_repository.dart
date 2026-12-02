@@ -7,6 +7,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../config/app_config.dart';
 import '../models/models.dart';
 import '../models/serialization.dart';
+import 'local_cache_store.dart';
 import 'repositories.dart';
 
 enum TrainingSource { scientistLab, userSubmission }
@@ -77,6 +78,23 @@ class TrainingAnnotation {
   final double? confidence;
   final bool isGroundTruth;
 
+  TrainingAnnotation copyWith({
+    ui.Rect? rect,
+    String? classLabel,
+    String? genusLabel,
+    bool clearGenusLabel = false,
+    double? confidence,
+    bool? isGroundTruth,
+  }) =>
+      TrainingAnnotation(
+        id: id,
+        rect: rect ?? this.rect,
+        classLabel: classLabel ?? this.classLabel,
+        genusLabel: clearGenusLabel ? null : (genusLabel ?? this.genusLabel),
+        confidence: confidence ?? this.confidence,
+        isGroundTruth: isGroundTruth ?? this.isGroundTruth,
+      );
+
   factory TrainingAnnotation.fromJson(Map<String, dynamic> m) => TrainingAnnotation(
         id: m['id'] as String? ?? newUuid(),
         rect: rectFromJson(Map<String, dynamic>.from(m['rect'] as Map)),
@@ -137,6 +155,47 @@ class TrainingSample {
 }
 
 @immutable
+class StagedBatchSlide {
+  const StagedBatchSlide({
+    required this.id,
+    required this.fileName,
+    required this.specimen,
+    required this.predictedGenus,
+    required this.boxes,
+    this.imageBytes,
+    this.objective = 40,
+    this.aiConfidence,
+  });
+
+  final String id;
+  final String fileName;
+  final Specimen specimen;
+  final String predictedGenus;
+  final List<Detection> boxes;
+  final Uint8List? imageBytes;
+  final int objective;
+  final double? aiConfidence;
+
+  StagedBatchSlide copyWith({
+    Specimen? specimen,
+    String? predictedGenus,
+    List<Detection>? boxes,
+    int? objective,
+    double? aiConfidence,
+  }) =>
+      StagedBatchSlide(
+        id: id,
+        fileName: fileName,
+        specimen: specimen ?? this.specimen,
+        predictedGenus: predictedGenus ?? this.predictedGenus,
+        boxes: boxes ?? this.boxes,
+        imageBytes: imageBytes,
+        objective: objective ?? this.objective,
+        aiConfidence: aiConfidence ?? this.aiConfidence,
+      );
+}
+
+@immutable
 class DatasetSummary {
   const DatasetSummary({
     this.goldCount = 0,
@@ -162,8 +221,9 @@ class DatasetSummary {
 /// - Source 1 (`scientist_lab` -> `verified_gold` ground truth)
 /// - Source 2 (`user_submission` -> confidence-routed review queue -> `verified_silver`)
 class TrainingDatasetRepository {
-  TrainingDatasetRepository({required this.reference});
+  TrainingDatasetRepository({required this.reference, this.cache});
   final ReferenceRepository reference;
+  final LocalCacheStore? cache;
 
   SupabaseClient? get _sb => AppConfig.supabaseReady ? Supabase.instance.client : null;
 
@@ -468,6 +528,266 @@ class TrainingDatasetRepository {
       );
     } catch (_) {
       return const DatasetSummary();
+    }
+  }
+
+  /// Commits a scientist-reviewed staging batch to Supabase ONLY upon explicit confirmation:
+  /// - `public.specimens` (`source = 'batch'`) + `public.detections` (`kind = 'confirmed'` / `'rejected'`)
+  /// - `public.training_samples` (`source_type = 'scientist_lab'`, `review_status = 'verified_gold'`)
+  /// - `public.training_annotations` (`class_label`, `genus_label`, `is_ground_truth = true`)
+  Future<List<Specimen>> commitVerifiedBatch({
+    required List<StagedBatchSlide> slides,
+    String lifeStage = 'adult_female',
+    String notes = 'Batch scientist review',
+  }) async {
+    final sb = _sb;
+    final uid = sb?.auth.currentUser?.id;
+    if (sb == null || uid == null) {
+      throw StateError('Sign in as a scientist or owner to confirm batch detections.');
+    }
+
+    final committed = <Specimen>[];
+    if (cache != null) {
+      await cache!.init();
+    }
+
+    for (final slide in slides) {
+      Uint8List? bytes = slide.imageBytes;
+      final localPath = slide.specimen.localPath;
+      if (bytes == null && localPath != null && localPath.isNotEmpty) {
+        final f = File(localPath);
+        if (await f.exists()) {
+          bytes = await f.readAsBytes();
+        }
+      }
+      if (bytes == null) continue;
+
+      int? imgWidth;
+      int? imgHeight;
+      try {
+        final codec = await ui.instantiateImageCodec(bytes);
+        final frame = await codec.getNextFrame();
+        imgWidth = frame.image.width;
+        imgHeight = frame.image.height;
+        frame.image.dispose();
+      } catch (_) {}
+
+      final dot = slide.fileName.lastIndexOf('.');
+      final ext = dot >= 0 ? slide.fileName.substring(dot).toLowerCase() : '.jpg';
+      final contentType = _contentType(slide.fileName);
+      final nowUtc = DateTime.now().toUtc().toIso8601String();
+      final genusInfo = reference.genus(slide.predictedGenus);
+
+      // 1. Insert / update specimen (`source = 'batch'`) & detections (`kind = 'confirmed'`).
+      final specUuid = ensureUuid(slide.specimen.id);
+      final specStoragePath = '$uid/$specUuid$ext';
+      await sb.storage.from('specimens').uploadBinary(
+            specStoragePath,
+            bytes,
+            fileOptions: FileOptions(upsert: true, contentType: contentType),
+          );
+      String? specSignedUrl;
+      try {
+        specSignedUrl = await sb.storage.from('specimens').createSignedUrl(specStoragePath, 60 * 60 * 24 * 7);
+      } catch (_) {}
+
+      await sb.from('specimens').upsert({
+        'id': specUuid,
+        'user_id': uid,
+        'seed': slide.specimen.seed,
+        'file_name': slide.fileName,
+        'storage_path': specStoragePath,
+        'objective': slide.objective,
+        'source': 'batch',
+        'blurry': slide.specimen.blurry,
+        'dark': slide.specimen.dark,
+        'worms': const <dynamic>[],
+        'captured_at': slide.specimen.capturedAt.toUtc().toIso8601String(),
+      });
+
+      final effectiveBoxes = slide.boxes.isNotEmpty
+          ? slide.boxes
+          : [
+              Detection(
+                id: newUuid(),
+                rect: const ui.Rect.fromLTRB(0.14, 0.14, 0.86, 0.86),
+                kind: BoxKind.confirmed,
+                confidence: 1.0,
+              ),
+            ];
+
+      final committedDetections = <Detection>[
+        for (final b in effectiveBoxes)
+          Detection(
+            id: ensureUuid(b.id),
+            rect: b.rect,
+            kind: b.kind == BoxKind.rejected ? BoxKind.rejected : BoxKind.confirmed,
+            confidence: b.confidence ?? 1.0,
+            rejectReason: b.rejectReason,
+          ),
+      ];
+
+      await sb.from('detections').upsert([
+        for (final d in committedDetections)
+          {
+            'id': d.id,
+            'specimen_id': specUuid,
+            'user_id': uid,
+            'rect': rectToJson(d.rect),
+            'kind': d.kind == BoxKind.rejected ? 'rejected' : 'confirmed',
+            'confidence': d.confidence ?? 1.0,
+            'reject_reason': d.rejectReason,
+          },
+      ]);
+
+      final committedSpec = Specimen(
+        id: specUuid,
+        seed: slide.specimen.seed,
+        fileName: slide.fileName,
+        objective: slide.objective,
+        worms: slide.specimen.worms,
+        capturedAt: slide.specimen.capturedAt,
+        source: CaptureSource.batch,
+        blurry: slide.specimen.blurry,
+        dark: slide.specimen.dark,
+        localPath: slide.specimen.localPath,
+        storagePath: specStoragePath,
+        imageUrl: specSignedUrl,
+      );
+      if (cache != null) {
+        await cache!.putSpecimen(committedSpec);
+        await cache!.putDetections(committedSpec.id, committedDetections);
+      }
+      committed.add(committedSpec);
+
+      // 2. Insert Gold ground-truth training sample & annotations.
+      final sampleId = newUuid();
+      final trainStoragePath = '$uid/lab_$sampleId$ext';
+      await sb.storage.from('training-dataset').uploadBinary(
+            trainStoragePath,
+            bytes,
+            fileOptions: FileOptions(upsert: true, contentType: contentType),
+          );
+
+      await sb.from('training_samples').insert({
+        'id': sampleId,
+        'submitted_by': uid,
+        'specimen_id': specUuid,
+        'source_type': 'scientist_lab',
+        'review_status': 'verified_gold',
+        'storage_bucket': 'training-dataset',
+        'storage_path': trainStoragePath,
+        'file_name': slide.fileName,
+        'image_width': imgWidth,
+        'image_height': imgHeight,
+        'objective': slide.objective,
+        'life_stage': lifeStage,
+        'verified_order': genusInfo.order,
+        'verified_family': genusInfo.family,
+        'verified_genus': slide.predictedGenus,
+        'reviewed_by': uid,
+        'review_notes': notes.trim(),
+        'reviewed_at': nowUtc,
+      });
+
+      await sb.from('training_annotations').insert([
+        for (final d in committedDetections)
+          {
+            'id': newUuid(),
+            'sample_id': sampleId,
+            'rect': rectToJson(d.rect),
+            'class_label': d.kind == BoxKind.rejected ? 'debris' : 'nematode',
+            'genus_label': d.kind == BoxKind.rejected ? null : slide.predictedGenus,
+            'confidence': d.confidence ?? 1.0,
+            'is_ground_truth': true,
+          },
+      ]);
+    }
+
+    return committed;
+  }
+
+  /// Queries verified Gold & Silver training samples for a specific [genus],
+  /// joined with their `training_annotations` (`sample_id`).
+  Future<List<TrainingSample>> listVerifiedSamplesByGenus(
+    String genus, {
+    int limit = 120,
+  }) async {
+    final sb = _sb;
+    if (sb == null || sb.auth.currentUser == null) return const [];
+
+    final rows = await sb
+        .from('training_samples')
+        .select('*, training_annotations(*)')
+        .eq('verified_genus', genus)
+        .inFilter('review_status', ['verified_gold', 'verified_silver'])
+        .order('created_at', ascending: false)
+        .limit(limit);
+
+    final result = <TrainingSample>[];
+    for (final raw in rows) {
+      final m = Map<String, dynamic>.from(raw);
+      final rawBoxes = m['training_annotations'] as List<dynamic>? ?? const <dynamic>[];
+      final boxes = [
+        for (final b in rawBoxes) TrainingAnnotation.fromJson(Map<String, dynamic>.from(b as Map)),
+      ];
+      String? signedUrl;
+      final path = m['storage_path'] as String?;
+      final bucket = m['storage_bucket'] as String? ?? 'training-dataset';
+      if (path != null && path.isNotEmpty) {
+        try {
+          signedUrl = await sb.storage.from(bucket).createSignedUrl(path, 60 * 60 * 12);
+        } catch (_) {}
+      }
+      result.add(_mapSample(m, boxes, signedUrl: signedUrl));
+    }
+    return result;
+  }
+
+  /// Saves edits to a verified sample's bounding boxes (`rect`), `genus_label`,
+  /// `verified_genus`, and audit metadata (`reviewed_by`, `reviewed_at`, `updated_at`),
+  /// keeping `review_status = 'verified_gold'`.
+  Future<void> updateVerifiedSampleDetection({
+    required String sampleId,
+    required String verifiedGenus,
+    required List<TrainingAnnotation> annotations,
+    required String reviewNotes,
+  }) async {
+    final sb = _sb;
+    final uid = sb?.auth.currentUser?.id;
+    if (sb == null || uid == null) {
+      throw StateError('Sign in as a scientist or owner to save verified detection edits.');
+    }
+
+    final info = reference.genus(verifiedGenus);
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+
+    await sb.from('training_samples').update({
+      'review_status': 'verified_gold',
+      'verified_order': info.order,
+      'verified_family': info.family,
+      'verified_genus': verifiedGenus,
+      'review_notes': reviewNotes.trim(),
+      'reviewed_by': uid,
+      'reviewed_at': nowIso,
+      'updated_at': nowIso,
+    }).eq('id', sampleId);
+
+    await sb.from('training_annotations').delete().eq('sample_id', sampleId);
+
+    if (annotations.isNotEmpty) {
+      await sb.from('training_annotations').insert([
+        for (final a in annotations)
+          {
+            'id': newUuid(),
+            'sample_id': sampleId,
+            'rect': rectToJson(a.rect),
+            'class_label': a.classLabel,
+            'genus_label': a.classLabel == 'nematode' ? verifiedGenus : null,
+            'confidence': a.confidence ?? 1.0,
+            'is_ground_truth': true,
+          },
+      ]);
     }
   }
 

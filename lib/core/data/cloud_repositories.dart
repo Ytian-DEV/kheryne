@@ -437,7 +437,7 @@ class HybridIdentificationRepository implements IdentificationRepository {
               'specimen_id': specUuid,
               'user_id': uid,
               'rect': rectToJson(d.rect),
-              'kind': d.kind.name,
+              'kind': d.kind == BoxKind.possible ? 'user' : d.kind.name,
               'confidence': d.confidence,
               'reject_reason': d.rejectReason,
             },
@@ -602,10 +602,11 @@ class HybridIdentificationRepository implements IdentificationRepository {
     yield const AnalysisProgress(AnalysisStage.family, 1.0);
     yield const AnalysisProgress(AnalysisStage.genus, 1.0);
 
+    final isPartial = detection.kind == BoxKind.possible;
     final report = Report(
       id: newUuid(),
       specimen: specimen,
-      detection: detection.copyWith(kind: BoxKind.confirmed),
+      detection: detection.copyWith(kind: isPartial ? BoxKind.user : BoxKind.confirmed),
       classification: cloudRes.classification,
       traits: cloudRes.traits.isNotEmpty
           ? cloudRes.traits
@@ -616,6 +617,7 @@ class HybridIdentificationRepository implements IdentificationRepository {
       createdAt: now(),
       inferenceSource: 'cloud_python',
       synced: false,
+      partialView: isPartial,
     );
     yield AnalysisProgress(AnalysisStage.done, 1, report: report);
   }
@@ -764,7 +766,7 @@ class HybridIdentificationRepository implements IdentificationRepository {
         'specimen_id': specUuid,
         'user_id': uid,
         'rect': rectToJson(report.detection.rect),
-        'kind': report.detection.kind.name,
+        'kind': report.detection.kind == BoxKind.possible ? 'user' : report.detection.kind.name,
         'confidence': report.detection.confidence,
         'reject_reason': report.detection.rejectReason,
       });

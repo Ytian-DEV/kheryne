@@ -11,6 +11,7 @@ import '../../core/widgets/widgets.dart';
 import '../scan/filters.dart';
 import 'box_actions.dart';
 import 'identify_controller.dart';
+import 'possible_nematode_dialog.dart';
 
 /// Identification Mode: pink candidates, purple user boxes, check, analyze.
 class IdentificationScreen extends ConsumerStatefulWidget {
@@ -41,8 +42,20 @@ class _IdentificationScreenState extends ConsumerState<IdentificationScreen> {
 
   IdentifyController get _c => ref.read(identifyControllerProvider(widget.specimenId).notifier);
 
-  void _analyze(Detection d) {
+  Future<void> _analyze(Detection d) async {
     setState(() => _popoverId = null);
+    if (d.kind == BoxKind.possible) {
+      final action = await showPossibleNematodeOverrideDialog(context);
+      if (!mounted) return;
+      if (action == PossibleNematodeAction.uploadBetterImage) {
+        final better = await pickBetterMicrographFile(context, ref);
+        if (better != null && mounted) {
+          context.pushTo(Routes.identify(better.id));
+        }
+        return;
+      }
+      if (action != PossibleNematodeAction.proceedAnyway) return;
+    }
     context.pushTo(Routes.analysis(widget.specimenId, d.id));
   }
 
@@ -180,7 +193,9 @@ class _IdentificationScreenState extends ConsumerState<IdentificationScreen> {
               setState(() => _popoverId = null);
               _c.setTool(tool);
             },
-            onAnalyze: selected?.kind == BoxKind.confirmed ? () => _analyze(selected!) : null,
+            onAnalyze: (selected?.kind == BoxKind.confirmed || selected?.kind == BoxKind.possible)
+                ? () => _analyze(selected!)
+                : null,
           ),
         ],
       ),
@@ -257,10 +272,12 @@ class _BottomPanel extends StatelessWidget {
     final hint = switch ((tool, selected?.kind)) {
       (CanvasTool.draw, _) => 'Drag on the image to draw a box around anything Kheryne missed.',
       (_, BoxKind.confirmed) => 'Confirmed. Analyze it to read the head, stylet and tail.',
+      (_, BoxKind.possible) =>
+        'Possible Nematode: full analysis cannot run automatically — a clearer, complete head-to-tail view is needed.',
       (_, BoxKind.rejected) => 'Kheryne doesn’t think this is a plant-parasitic nematode.',
       (_, BoxKind.user) => 'Drag to move, use the corners to resize, then check it.',
       (_, BoxKind.ai) => 'Check this candidate to confirm it before analysis.',
-      _ => 'Tap a box to check it. Only green boxes can be analyzed.',
+      _ => 'Tap a box to check it. Only green boxes can be analyzed automatically.',
     };
     return Container(
       decoration: BoxDecoration(
@@ -280,13 +297,19 @@ class _BottomPanel extends StatelessWidget {
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Icon(KIcons.info, size: 18, color: k.textSecondary),
+              Icon(selected?.kind == BoxKind.possible ? KIcons.warning : KIcons.info,
+                  size: 18, color: selected?.kind == BoxKind.possible ? k.warning : k.textSecondary),
               const SizedBox(width: KSpace.s8),
               Expanded(child: Text(hint, style: t.caption)),
             ],
           ),
           const SizedBox(height: KSpace.s12),
-          KButton(label: 'Analyze nematode', icon: KIcons.scan, expand: true, onPressed: onAnalyze),
+          KButton(
+            label: selected?.kind == BoxKind.possible ? 'Analyze anyway…' : 'Analyze nematode',
+            icon: selected?.kind == BoxKind.possible ? KIcons.warning : KIcons.scan,
+            expand: true,
+            onPressed: onAnalyze,
+          ),
         ],
       ),
     );

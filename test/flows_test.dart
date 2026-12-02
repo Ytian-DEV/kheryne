@@ -1,9 +1,19 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kheryne/core/data/training_repository.dart';
+import 'package:kheryne/core/layout/form_factor.dart';
 import 'package:kheryne/core/models/models.dart';
+import 'package:kheryne/core/theme/theme.dart';
 import 'package:kheryne/core/widgets/widgets.dart';
+import 'package:kheryne/features/identify/identification_screen.dart';
+import 'package:kheryne/features/identify/identify_controller.dart';
+import 'package:kheryne/features/training/batch_review_view.dart';
+import 'package:kheryne/features/training/training_screen.dart';
+import 'package:kheryne/features/training/verified_genus_gallery_screen.dart';
 import 'package:kheryne/mock/genera.dart';
+import 'package:kheryne/mock/specimens.dart';
 
 import 'helpers/harness.dart';
 
@@ -176,5 +186,198 @@ void main() {
     await tester.tap(find.text('Use offline'));
     await settle(tester);
     expect(find.text('Start live scan'), findsWidgets);
+  });
+
+  testWidgets('possible nematode partial crop shows override popup and partial-view report badge', (tester) async {
+    await pumpApp(tester, '/identify/sp-39');
+
+    final container = ProviderScope.containerOf(tester.element(find.byType(IdentificationScreen)));
+    final ctrl = container.read(identifyControllerProvider('sp-39').notifier);
+    final st = container.read(identifyControllerProvider('sp-39'));
+    final firstWorm = st.specimen!.worms.firstWhere((w) => w.isNematode).bounds;
+
+    // Add a user box covering only ~25% of the nematode body (partial view),
+    // then tap it to open the action popover.
+    final partial = Rect.fromLTWH(firstWorm.left, firstWorm.top, firstWorm.width * 0.5, firstWorm.height * 0.5);
+    ctrl.addUserBox(partial);
+    await settle(tester);
+    final userBox = find.byWidgetPredicate((w) => w is DetectionBox && w.detection.kind == BoxKind.user);
+    await tester.tapAt(tester.getCenter(userBox.first));
+    await settle(tester);
+
+    expect(find.text('Check if nematode'), findsOneWidget);
+    await tester.tap(find.text('Check if nematode'));
+    await settle(tester);
+
+    // Must flag as Possible Nematode instead of bluntly rejecting as Not a nematode.
+    expect(find.text('Possible Nematode'), findsWidgets);
+    expect(find.text('Not a nematode'), findsNothing);
+    expect(find.text('Analyze anyway…'), findsWidgets);
+
+    await tester.tap(find.text('Analyze anyway…').first);
+    await settle(tester);
+
+    expect(
+      find.text('Possible nematode detected. For accurate analysis, we recommend uploading a clearer, full head-to-tail image of the nematode.'),
+      findsOneWidget,
+    );
+    expect(find.text('Upload Better Image'), findsOneWidget);
+    expect(find.text('Proceed Anyway'), findsOneWidget);
+
+    await tester.tap(find.text('Proceed Anyway'));
+    await settle(tester, 30);
+
+    expect(find.text('Partial view · low confidence'), findsOneWidget);
+    expect(find.textContaining('Partial nematode view · Scientist override'), findsOneWidget);
+  });
+
+  testWidgets('batch import scientist review renders horizontal genus strip and requires modal confirmation', (tester) async {
+    await loadAppFonts();
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final s1 = makeSpecimen(101, capturedAt: fixedNow, fileName: 'pra_01.jpg');
+    final s2 = makeSpecimen(102, capturedAt: fixedNow, fileName: 'cri_02.jpg');
+    final staged = [
+      StagedBatchSlide(
+        id: 'b1',
+        fileName: 'pra_01.jpg',
+        specimen: s1,
+        predictedGenus: 'Pratylenchus',
+        boxes: const [
+          Detection(id: 'd1', rect: Rect.fromLTRB(0.2, 0.2, 0.8, 0.8), kind: BoxKind.confirmed, confidence: 0.94),
+        ],
+      ),
+      StagedBatchSlide(
+        id: 'b2',
+        fileName: 'cri_02.jpg',
+        specimen: s2,
+        predictedGenus: 'Criconema',
+        boxes: const [
+          Detection(id: 'd2', rect: Rect.fromLTRB(0.25, 0.2, 0.75, 0.85), kind: BoxKind.confirmed, confidence: 0.91),
+        ],
+      ),
+    ];
+
+    var commitCalls = 0;
+    await tester.pumpWidget(
+      ProviderScope(
+        child: FormFactorScope(
+          value: const FormFactor(isDesktop: true),
+          child: MaterialApp(
+            theme: KheryneTheme.light(),
+            home: BatchImportReviewScreen(
+              initialSlides: staged,
+              onCommitOverride: (slides) async {
+                commitCalls++;
+                return [for (final s in slides) s.specimen];
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    await settle(tester);
+
+    // No auto-commit before confirmation.
+    expect(commitCalls, 0);
+    expect(find.text('Pratylenchus'), findsWidgets);
+    expect(find.text('Criconema'), findsWidgets);
+
+    // Verify bottom strip genus names are italic.
+    for (final gn in tester.widgetList<GenusName>(find.byType(GenusName))) {
+      final t = tester.widget<Text>(find.descendant(of: find.byWidget(gn), matching: find.byType(Text)).first);
+      expect(t.style?.fontStyle, FontStyle.italic);
+    }
+
+    await tester.tap(find.text('Confirm All Detections & Labels'));
+    await settle(tester);
+    expect(find.text('Confirm that all imported images are properly detected and labeled?'), findsOneWidget);
+
+    // Cancelling keeps commitCount at 0.
+    await tester.tap(find.text('Cancel'));
+    await settle(tester);
+    expect(commitCalls, 0);
+
+    // Confirming commits once.
+    await tester.tap(find.text('Confirm All Detections & Labels'));
+    await settle(tester);
+    await tester.tap(find.text('Confirm'));
+    await settle(tester);
+    expect(commitCalls, 1);
+  });
+
+  testWidgets('clickable verified samples per genus opens read-only viewer and protects edit mode with accuracy warning', (tester) async {
+    final sample = TrainingSample(
+      id: 'ts-1',
+      submittedBy: 'sci-1',
+      sourceType: TrainingSource.scientistLab,
+      reviewStatus: ReviewStatus.verifiedGold,
+      storagePath: 'sci-1/lab_ts-1.jpg',
+      fileName: 'pratylenchus_gold_01.jpg',
+      objective: 40,
+      lifeStage: 'adult_female',
+      createdAt: fixedNow,
+      verifiedOrder: 'Rhabditida',
+      verifiedFamily: 'Pratylenchidae',
+      verifiedGenus: 'Pratylenchus',
+      reviewNotes: 'Clear short pharyngeal overlap.',
+      annotations: const [
+        TrainingAnnotation(
+          id: 'ta-1',
+          rect: Rect.fromLTRB(0.2, 0.25, 0.8, 0.75),
+          classLabel: 'nematode',
+          genusLabel: 'Pratylenchus',
+          isGroundTruth: true,
+        ),
+      ],
+    );
+
+    await pumpApp(
+      tester,
+      '/tools/training',
+      desktop: true,
+      overrides: [
+        trainingSummaryProvider.overrideWith(
+          (ref) async => const DatasetSummary(
+            goldCount: 1,
+            perGenusVerified: {'Pratylenchus': 1},
+          ),
+        ),
+        verifiedGenusSamplesProvider('Pratylenchus').overrideWith((ref) async => [sample]),
+      ],
+    );
+
+    await tester.tap(find.text('Dataset stats'));
+    await settle(tester);
+
+    expect(find.text('1 verified'), findsOneWidget);
+    await tester.tap(find.text('Pratylenchus').first);
+    await settle(tester);
+
+    // Default read-only mode.
+    expect(find.text('Read-only verified sample'), findsOneWidget);
+    expect(find.text('Clear short pharyngeal overlap.'), findsOneWidget);
+    expect(find.text('Edit Detection'), findsOneWidget);
+    expect(find.text('Save Changes'), findsNothing);
+
+    // Protected Edit Detection warning popup.
+    await tester.tap(find.text('Edit Detection'));
+    await settle(tester);
+
+    expect(find.text('Are you sure you want to edit this verified nematode detection?'), findsOneWidget);
+    expect(
+      find.text(
+        'Note: Editing verified detections modifies the training dataset and will directly impact the model\'s detection accuracy—this may either improve or reduce model performance.',
+      ),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('Confirm Edit'));
+    await settle(tester);
+
+    expect(find.text('Editing unlocked'), findsOneWidget);
+    expect(find.text('Save Changes'), findsOneWidget);
   });
 }

@@ -17,6 +17,9 @@ import '../../core/theme/theme.dart';
 import '../../core/utils/format.dart';
 import '../../core/widgets/widgets.dart';
 import '../auth/auth_controller.dart';
+import 'batch_review_view.dart';
+import 'genus_picker_sheet.dart';
+import 'verified_genus_gallery_screen.dart';
 
 const _labImageGroup = XTypeGroup(
   label: 'Microscope images',
@@ -163,7 +166,7 @@ class _LabSampleComposerState extends ConsumerState<_LabSampleComposer> {
     final cache = ref.read(localCacheProvider);
     final tempId = newUuid();
     final savedPath = await cache.persistImageBytes(tempId, file.name, bytes);
-    final inferred = _inferGenusFromFileName(
+    final inferred = inferGenusFromFileName(
       file.name,
       ref.read(referenceRepositoryProvider).allGenera,
     );
@@ -308,7 +311,7 @@ class _LabSampleComposerState extends ConsumerState<_LabSampleComposer> {
 
   Future<void> _pickGenus() async {
     final repo = ref.read(referenceRepositoryProvider);
-    final picked = await _showGenusPickerSheet(
+    final picked = await showGenusPickerSheet(
       context,
       title: 'Ground-truth genus',
       current: _genus,
@@ -318,26 +321,61 @@ class _LabSampleComposerState extends ConsumerState<_LabSampleComposer> {
     if (picked != null) setState(() => _genus = picked);
   }
 
-  Future<void> _bulkImportFolder() async {
-    final dirPath = await getDirectoryPath(confirmButtonText: 'Import dataset folder');
-    if (dirPath == null || dirPath.trim().isEmpty) return;
-
-    final root = Directory(dirPath);
-    if (!await root.exists()) return;
-
+  Future<void> _stageAndReviewBatch({required bool folder}) async {
+    final inputs = <BatchFileInput>[];
     const exts = {'.jpg', '.jpeg', '.png', '.webp', '.tif', '.tiff'};
-    final imageFiles = <File>[];
-    await for (final entity in root.list(recursive: true, followLinks: false)) {
-      if (entity is File) {
-        final dot = entity.path.lastIndexOf('.');
-        final ext = dot >= 0 ? entity.path.substring(dot).toLowerCase() : '';
-        if (exts.contains(ext)) imageFiles.add(entity);
+
+    if (folder) {
+      final dirPath = await getDirectoryPath(confirmButtonText: 'Import dataset folder');
+      if (dirPath == null || dirPath.trim().isEmpty) return;
+      final root = Directory(dirPath);
+      if (!await root.exists()) return;
+
+      final imageFiles = <File>[];
+      await for (final entity in root.list(recursive: true, followLinks: false)) {
+        if (entity is File) {
+          final dot = entity.path.lastIndexOf('.');
+          final ext = dot >= 0 ? entity.path.substring(dot).toLowerCase() : '';
+          if (exts.contains(ext)) imageFiles.add(entity);
+        }
+      }
+      imageFiles.sort((a, b) => a.path.compareTo(b.path));
+      for (final imgFile in imageFiles) {
+        final name = imgFile.uri.pathSegments.isNotEmpty
+            ? imgFile.uri.pathSegments.last
+            : imgFile.path.split(Platform.pathSeparator).last;
+        final parentName = imgFile.parent.path != root.path
+            ? imgFile.parent.path.split(Platform.pathSeparator).last
+            : null;
+        final dot = imgFile.path.lastIndexOf('.');
+        final txtPath = dot >= 0 ? '${imgFile.path.substring(0, dot)}.txt' : '${imgFile.path}.txt';
+        inputs.add((
+          fileName: name,
+          bytes: await imgFile.readAsBytes(),
+          parentFolder: parentName,
+          adjacentTxtPath: txtPath,
+        ));
+      }
+    } else {
+      final pickedFiles = await openFiles(acceptedTypeGroups: const [_labImageGroup]);
+      if (pickedFiles.isEmpty) return;
+      for (final f in pickedFiles) {
+        final path = f.path;
+        final dot = path.lastIndexOf('.');
+        final txtPath = path.isNotEmpty
+            ? (dot >= 0 ? '${path.substring(0, dot)}.txt' : '$path.txt')
+            : null;
+        inputs.add((
+          fileName: f.name,
+          bytes: await f.readAsBytes(),
+          parentFolder: null,
+          adjacentTxtPath: txtPath,
+        ));
       }
     }
-    imageFiles.sort((a, b) => a.path.compareTo(b.path));
 
-    if (imageFiles.isEmpty) {
-      if (mounted) showToast(context, 'No microscope images found in that folder.');
+    if (inputs.isEmpty) {
+      if (mounted) showToast(context, 'No microscope images found.');
       return;
     }
 
@@ -345,141 +383,49 @@ class _LabSampleComposerState extends ConsumerState<_LabSampleComposer> {
       _bulkImporting = true;
       _cancelBulk = false;
       _bulkDone = 0;
-      _bulkTotal = imageFiles.length;
+      _bulkTotal = inputs.length;
       _bulkCurrentGenus = null;
     });
 
-    final allGenera = ref.read(referenceRepositoryProvider).allGenera;
-    final repo = ref.read(trainingRepositoryProvider);
-    final ml = ref.read(mlServerClientProvider);
-    final online = ref.read(onlineProvider);
-    var importedCount = 0;
-
     try {
-      for (final imgFile in imageFiles) {
-        if (_cancelBulk || !mounted) break;
-        final name = imgFile.uri.pathSegments.isNotEmpty
-            ? imgFile.uri.pathSegments.last
-            : imgFile.path.split(Platform.pathSeparator).last;
-        final parentName = imgFile.parent.path != root.path
-            ? imgFile.parent.path.split(Platform.pathSeparator).last
-            : '';
+      final staged = await stageBatchFiles(
+        files: inputs,
+        allGenera: ref.read(referenceRepositoryProvider).allGenera,
+        defaultGenus: _genus,
+        objective: _objective,
+        cache: ref.read(localCacheProvider),
+        mlClient: ref.read(mlServerClientProvider),
+        isOnline: ref.read(onlineProvider),
+        isCancelled: () => _cancelBulk || !mounted,
+        onProgress: (done, total, genus) {
+          if (!mounted) return;
+          setState(() {
+            _bulkDone = done;
+            _bulkTotal = total;
+            _bulkCurrentGenus = genus;
+          });
+        },
+      );
 
-        final inferred = _inferGenusFromFileName(parentName, allGenera) ??
-            _inferGenusFromFileName(name, allGenera) ??
-            _genus;
+      if (!mounted) return;
+      setState(() {
+        _bulkImporting = false;
+        _cancelBulk = false;
+      });
+      if (staged.isEmpty) return;
 
-        if (mounted) {
-          setState(() => _bulkCurrentGenus = inferred);
-        }
-
-        final bytes = await imgFile.readAsBytes();
-        final annotations = <TrainingAnnotation>[];
-
-        // 1. Check if an adjacent YOLO label file (<stem>.txt) exists
-        final dot = imgFile.path.lastIndexOf('.');
-        final txtPath = dot >= 0 ? '${imgFile.path.substring(0, dot)}.txt' : '${imgFile.path}.txt';
-        final txtFile = File(txtPath);
-        if (await txtFile.exists()) {
-          final lines = await txtFile.readAsLines();
-          for (final ln in lines) {
-            final parts = ln.trim().split(RegExp(r'\s+'));
-            if (parts.length >= 5) {
-              final cls = int.tryParse(parts[0]) ?? 0;
-              final cx = double.tryParse(parts[1]) ?? 0.5;
-              final cy = double.tryParse(parts[2]) ?? 0.5;
-              final bw = double.tryParse(parts[3]) ?? 0.6;
-              final bh = double.tryParse(parts[4]) ?? 0.6;
-              annotations.add(
-                TrainingAnnotation(
-                  id: newUuid(),
-                  rect: Rect.fromLTRB(
-                    (cx - bw / 2).clamp(0.0, 0.98),
-                    (cy - bh / 2).clamp(0.0, 0.98),
-                    (cx + bw / 2).clamp(0.02, 1.0),
-                    (cy + bh / 2).clamp(0.02, 1.0),
-                  ),
-                  classLabel: cls == 0 ? 'nematode' : 'debris',
-                  genusLabel: cls == 0 ? inferred : null,
-                  confidence: 1.0,
-                  isGroundTruth: true,
-                ),
-              );
-            }
-          }
-        }
-
-        // 2. Otherwise auto-localize nematode box via ML server
-        if (annotations.isEmpty && online) {
-          final detRes = await ml.detect(imageBytes: bytes, fileName: name);
-          if (detRes != null && detRes.detections.isNotEmpty) {
-            annotations.add(
-              TrainingAnnotation(
-                id: newUuid(),
-                rect: detRes.detections.first.rect,
-                classLabel: 'nematode',
-                genusLabel: inferred,
-                confidence: 1.0,
-                isGroundTruth: true,
-              ),
-            );
-          }
-        }
-
-        if (annotations.isEmpty) {
-          annotations.add(
-            TrainingAnnotation(
-              id: newUuid(),
-              rect: const Rect.fromLTRB(0.14, 0.14, 0.86, 0.86),
-              classLabel: 'nematode',
-              genusLabel: inferred,
-              confidence: 1.0,
-              isGroundTruth: true,
-            ),
-          );
-        }
-
-        if (widget.isCurator) {
-          await repo.submitScientistLabSample(
-            imageBytes: bytes,
-            fileName: name,
-            verifiedGenus: inferred,
-            objective: _objective,
+      await Navigator.of(context).push<List<Specimen>>(
+        MaterialPageRoute<List<Specimen>>(
+          builder: (_) => BatchImportReviewScreen(
+            initialSlides: staged,
             lifeStage: _lifeStage,
-            annotations: annotations,
-            notes: 'Bulk folder import',
-          );
-        } else {
-          await repo.submitUserDetectionSample(
-            specimen: Specimen(
-              id: newUuid(),
-              seed: 1,
-              fileName: name,
-              objective: _objective,
-              worms: const [],
-              capturedAt: DateTime.now(),
-            ),
-            detections: [
-              for (final a in annotations)
-                Detection(id: a.id, rect: a.rect, kind: BoxKind.confirmed, confidence: 1.0),
-            ],
-            imageBytes: bytes,
-          );
-        }
-
-        importedCount++;
-        if (mounted) {
-          setState(() => _bulkDone = importedCount);
-        }
-      }
-
-      ref.invalidate(trainingSummaryProvider);
-      ref.invalidate(reviewQueueSamplesProvider);
-      if (mounted) {
-        showToast(context, 'Bulk-imported $importedCount slide${importedCount == 1 ? '' : 's'} into Supabase!');
-      }
+          ),
+        ),
+      );
     } catch (e) {
-      if (mounted) showToast(context, 'Bulk import stopped after $importedCount slides: $e');
+      if (mounted) {
+        showToast(context, 'Could not stage batch images: $e');
+      }
     } finally {
       if (mounted) {
         setState(() {
@@ -524,7 +470,7 @@ class _LabSampleComposerState extends ConsumerState<_LabSampleComposer> {
                           spacing: KSpace.s8,
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            Text('Bulk importing $_bulkDone / $_bulkTotal slides', style: t.headline),
+                            Text('Staging $_bulkDone / $_bulkTotal slides (not saved yet)', style: t.headline),
                             if (_bulkCurrentGenus != null) GenusName(_bulkCurrentGenus!, style: t.calloutStrong),
                           ],
                         ),
@@ -558,7 +504,7 @@ class _LabSampleComposerState extends ConsumerState<_LabSampleComposer> {
                   Text('Select a slide or bulk-import a folder', style: t.title2),
                   const SizedBox(height: KSpace.s4),
                   Text(
-                    'Single slide: draw exact nematode & negative debris boxes.\nBulk folder (100–1,000+ images): auto-detects genus from subfolder/filename and auto-boxes each worm.',
+                    'Single slide: draw exact nematode & negative debris boxes.\nBulk import (files or folder): runs local auto-detection & genus pre-labeling for scientist review before saving.',
                     style: t.caption,
                     textAlign: TextAlign.center,
                   ),
@@ -574,9 +520,14 @@ class _LabSampleComposerState extends ConsumerState<_LabSampleComposer> {
                         onPressed: _bulkImporting ? null : _pickSlide,
                       ),
                       KButton.secondary(
+                        label: 'Import batch files',
+                        icon: KIcons.images,
+                        onPressed: _bulkImporting ? null : () => _stageAndReviewBatch(folder: false),
+                      ),
+                      KButton.secondary(
                         label: 'Bulk import folder',
                         icon: KIcons.folder,
-                        onPressed: _bulkImporting ? null : _bulkImportFolder,
+                        onPressed: _bulkImporting ? null : () => _stageAndReviewBatch(folder: true),
                       ),
                     ],
                   ),
@@ -602,6 +553,7 @@ class _LabSampleComposerState extends ConsumerState<_LabSampleComposer> {
                     detections: _boxes,
                     selectedId: _selectedBoxId,
                     tool: _tool,
+                    allowEditAllBoxes: true,
                     onSelect: (id) => setState(() => _selectedBoxId = id),
                     onCreate: _addBox,
                     onChange: (id, rect) => setState(() {
@@ -776,7 +728,7 @@ class _QueueSampleCardState extends ConsumerState<_QueueSampleCard> {
 
   Future<void> _pickGenus() async {
     final repo = ref.read(referenceRepositoryProvider);
-    final picked = await _showGenusPickerSheet(
+    final picked = await showGenusPickerSheet(
       context,
       title: 'Assign verified genus',
       current: _selectedGenus,
@@ -1119,7 +1071,12 @@ class _DatasetBalanceViewState extends ConsumerState<_DatasetBalanceView> {
                     titleWidget: GenusName(g.name, style: t.bodyStyle),
                     subtitle: g.family,
                     value: '${summary.perGenusVerified[g.name] ?? 0} verified',
-                    chevron: false,
+                    chevron: true,
+                    onTap: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => VerifiedGenusGalleryScreen(genusName: g.name),
+                      ),
+                    ),
                   ),
               ],
             ),
@@ -1135,7 +1092,12 @@ class _DatasetBalanceViewState extends ConsumerState<_DatasetBalanceView> {
                         title: entry.key,
                         titleWidget: GenusName(entry.key, style: t.bodyStyle),
                         value: '${entry.value} verified',
-                        chevron: false,
+                        chevron: true,
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => VerifiedGenusGalleryScreen(genusName: entry.key),
+                          ),
+                        ),
                       ),
                 ],
               ),
@@ -1162,166 +1124,6 @@ class _DatasetBalanceViewState extends ConsumerState<_DatasetBalanceView> {
           ],
         ),
       ),
-    );
-  }
-}
-
-String? _inferGenusFromFileName(String fileName, List<GenusInfo> allGenera) {
-  final lower = fileName.toLowerCase();
-  final sorted = [...allGenera]..sort((a, b) => b.name.length.compareTo(a.name.length));
-  for (final g in sorted) {
-    final gLower = g.name.toLowerCase();
-    if (RegExp('(^|[^a-z])$gLower([^a-z]|\$)').hasMatch(lower)) {
-      return g.name;
-    }
-  }
-  return null;
-}
-
-Future<String?> _showGenusPickerSheet(
-  BuildContext context, {
-  required String title,
-  required String current,
-  required List<GenusInfo> targetGenera,
-  required List<GenusInfo> allGenera,
-}) {
-  return showKBottomSheet<String>(
-    context,
-    title: title,
-    initial: 0.85,
-    detents: const [0.65, 0.85, 0.95],
-    builder: (ctx, scrollController) => _GenusPickerList(
-      scrollController: scrollController,
-      current: current,
-      targetGenera: targetGenera,
-      allGenera: allGenera,
-    ),
-  );
-}
-
-class _GenusPickerList extends StatefulWidget {
-  const _GenusPickerList({
-    required this.scrollController,
-    required this.current,
-    required this.targetGenera,
-    required this.allGenera,
-  });
-
-  final ScrollController scrollController;
-  final String current;
-  final List<GenusInfo> targetGenera;
-  final List<GenusInfo> allGenera;
-
-  @override
-  State<_GenusPickerList> createState() => _GenusPickerListState();
-}
-
-class _GenusPickerListState extends State<_GenusPickerList> {
-  String _query = '';
-
-  bool _matches(GenusInfo g, String q) {
-    if (q.isEmpty) return true;
-    return g.name.toLowerCase().contains(q) ||
-        g.family.toLowerCase().contains(q) ||
-        g.commonName.toLowerCase().contains(q);
-  }
-
-  String? _normalizedCustom(String raw) {
-    final clean = raw.trim().replaceAll(RegExp(r'[^A-Za-z]'), '');
-    if (clean.length < 3) return null;
-    final cap = '${clean[0].toUpperCase()}${clean.substring(1).toLowerCase()}';
-    if (widget.allGenera.any((g) => g.name.toLowerCase() == cap.toLowerCase())) {
-      return null;
-    }
-    return cap;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final q = _query.trim().toLowerCase();
-    final targetNames = {for (final g in widget.targetGenera) g.name};
-    final filteredTarget = [
-      for (final g in widget.targetGenera)
-        if (_matches(g, q)) g,
-    ];
-    final filteredOther = [
-      for (final g in widget.allGenera)
-        if (!targetNames.contains(g.name) && _matches(g, q)) g,
-    ];
-    final custom = _normalizedCustom(_query);
-
-    return ListView(
-      controller: widget.scrollController,
-      padding: const EdgeInsets.all(KSpace.s16),
-      children: [
-        TextField(
-          autofocus: true,
-          onChanged: (v) => setState(() => _query = v),
-          decoration: const InputDecoration(
-            hintText: 'Search genus, family or common name (e.g. Criconema)…',
-            prefixIcon: Icon(KIcons.search, size: KSize.icon),
-          ),
-        ),
-        const SizedBox(height: KSpace.s16),
-        if (filteredTarget.isNotEmpty) ...[
-          KListSection(
-            header: 'PHILIPPINE TARGET GENERA (${filteredTarget.length})',
-            children: [
-              for (final g in filteredTarget)
-                KListRow(
-                  title: g.name,
-                  titleWidget: GenusName(g.name, style: context.t.bodyStyle),
-                  subtitle: '${g.commonName} · ${g.family}',
-                  trailing: g.name == widget.current
-                      ? Icon(KIcons.check, color: context.k.primary, size: KSize.icon)
-                      : null,
-                  chevron: false,
-                  onTap: () => Navigator.of(context).pop(g.name),
-                ),
-            ],
-          ),
-          const SizedBox(height: KSpace.s16),
-        ],
-        if (filteredOther.isNotEmpty) ...[
-          KListSection(
-            header: 'ALL NEMYS 2026 GENERA (${filteredOther.length})',
-            footer: 'Accepted plant-parasitic genera across all 14 families.',
-            children: [
-              for (final g in filteredOther)
-                KListRow(
-                  title: g.name,
-                  titleWidget: GenusName(g.name, style: context.t.bodyStyle),
-                  subtitle: '${g.family} · ${g.order}',
-                  trailing: g.name == widget.current
-                      ? Icon(KIcons.check, color: context.k.primary, size: KSize.icon)
-                      : null,
-                  chevron: false,
-                  onTap: () => Navigator.of(context).pop(g.name),
-                ),
-            ],
-          ),
-          const SizedBox(height: KSpace.s16),
-        ],
-        if (custom != null)
-          KListSection(
-            header: 'CUSTOM GENUS LABEL',
-            children: [
-              KListRow(
-                title: custom,
-                titleWidget: Row(
-                  children: [
-                    Text('Use ', style: context.t.bodyStyle),
-                    GenusName(custom, style: context.t.bodyStyle),
-                  ],
-                ),
-                subtitle: 'Save ground-truth label for a genus outside the bundled list',
-                leading: KIcons.plus,
-                chevron: false,
-                onTap: () => Navigator.of(context).pop(custom),
-              ),
-            ],
-          ),
-      ],
     );
   }
 }

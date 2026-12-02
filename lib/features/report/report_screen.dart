@@ -63,6 +63,15 @@ class ReportBody extends ConsumerWidget {
         RegionHeader(report: report),
         const SizedBox(height: KSpace.s20),
         ReportHeadline(report: report),
+        if (report.partialView) ...[
+          const SizedBox(height: KSpace.s12),
+          const StatusBanner(
+            title: 'Partial nematode view · Scientist override',
+            message:
+                'Analyzed without a complete head-to-tail view. Upload a clearer full-length specimen to confirm genus-level traits.',
+            tone: BannerTone.warning,
+          ),
+        ],
         if (report.classification.isUncertain) ...[
           const SizedBox(height: KSpace.s16),
           UncertainCard(onOpenKey: () => context.pushTo(Routes.key(fromReport: report.id))),
