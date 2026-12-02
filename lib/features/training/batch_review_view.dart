@@ -13,6 +13,7 @@ import '../../core/providers.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import 'genus_picker_sheet.dart';
+import 'thumbnail_strip_navigator.dart';
 import 'training_screen.dart';
 
 typedef BatchFileInput = ({
@@ -496,83 +497,76 @@ class _BatchImportReviewScreenState extends ConsumerState<BatchImportReviewScree
               ],
             ),
           ),
-          Container(
-            height: 122,
-            decoration: BoxDecoration(
-              color: k.background,
-              border: Border(top: BorderSide(color: k.separator)),
-            ),
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: KSpace.s16, vertical: KSpace.s8),
-              itemCount: _slides.length,
-              separatorBuilder: (_, _) => const SizedBox(width: KSpace.s8),
-              itemBuilder: (context, i) {
-                final item = _slides[i];
-                final active = i == _index;
-                return Pressable(
-                  onTap: () => _selectSlide(i),
-                  selected: active,
-                  semanticLabel: 'Slide ${i + 1}, ${item.fileName}, ${item.predictedGenus}',
-                  borderRadius: KRadius.smAll,
-                  child: Container(
-                    width: 108,
-                    padding: const EdgeInsets.all(KSpace.s4),
-                    decoration: BoxDecoration(
-                      color: k.surface,
-                      borderRadius: KRadius.smAll,
-                      border: Border.all(
-                        color: active ? k.primary : k.separator,
-                        width: active ? 2 : 1,
-                      ),
+          ThumbnailStripNavigator(
+            itemCount: _slides.length,
+            activeIndex: _index,
+            itemWidth: 108,
+            stripHeight: 114,
+            onSelect: _committing ? null : _selectSlide,
+            itemBuilder: (context, i, active) {
+              final item = _slides[i];
+              return Pressable(
+                onTap: () => _selectSlide(i),
+                selected: active,
+                semanticLabel: 'Slide ${i + 1}, ${item.fileName}, ${item.predictedGenus}',
+                borderRadius: KRadius.smAll,
+                child: Container(
+                  width: 108,
+                  padding: const EdgeInsets.all(KSpace.s4),
+                  decoration: BoxDecoration(
+                    color: k.surface,
+                    borderRadius: KRadius.smAll,
+                    border: Border.all(
+                      color: active ? k.primary : k.separator,
+                      width: active ? 2 : 1,
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(6),
-                                child: Micrograph(specimen: item.specimen),
-                              ),
-                              Positioned(
-                                right: 4,
-                                top: 4,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                                  decoration: BoxDecoration(
-                                    color: item.boxes.isEmpty
-                                        ? k.warning
-                                        : k.canvas.withValues(alpha: 0.78),
-                                    borderRadius: KRadius.pill,
-                                  ),
-                                  child: Text(
-                                    '${item.boxes.length}',
-                                    style: t.micro.copyWith(
-                                      color: item.boxes.isEmpty ? k.onPrimary : k.overlayText,
-                                      fontFeatures: KType.tabular,
-                                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(6),
+                              child: Micrograph(specimen: item.specimen),
+                            ),
+                            Positioned(
+                              right: 4,
+                              top: 4,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                decoration: BoxDecoration(
+                                  color: item.boxes.isEmpty
+                                      ? k.warning
+                                      : k.canvas.withValues(alpha: 0.78),
+                                  borderRadius: KRadius.pill,
+                                ),
+                                child: Text(
+                                  '${item.boxes.length}',
+                                  style: t.micro.copyWith(
+                                    color: item.boxes.isEmpty ? k.onPrimary : k.overlayText,
+                                    fontFeatures: KType.tabular,
                                   ),
                                 ),
                               ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: KSpace.s4),
-                        GenusName(
-                          item.predictedGenus,
-                          style: t.micro.copyWith(color: active ? k.primary : k.text),
-                          maxLines: 1,
-                          textAlign: TextAlign.center,
-                        ),
-                      ],
-                    ),
+                      ),
+                      const SizedBox(height: KSpace.s4),
+                      GenusName(
+                        item.predictedGenus,
+                        style: t.micro.copyWith(color: active ? k.primary : k.text),
+                        maxLines: 1,
+                        textAlign: TextAlign.center,
+                      ),
+                    ],
                   ),
-                );
-              },
-            ),
+                ),
+              );
+            },
           ),
         ],
       ),

@@ -9,6 +9,7 @@ import '../../core/theme/theme.dart';
 import '../../core/utils/format.dart';
 import '../../core/widgets/widgets.dart';
 import 'genus_picker_sheet.dart';
+import 'thumbnail_strip_navigator.dart';
 import 'training_screen.dart';
 
 /// Verified Gold & Silver samples for a single genus, joined with `training_annotations`.
@@ -479,64 +480,63 @@ class _VerifiedGenusGalleryScreenState extends ConsumerState<VerifiedGenusGaller
                   ],
                 ),
               ),
-              Container(
-                height: 112,
-                decoration: BoxDecoration(
-                  color: k.background,
-                  border: Border(top: BorderSide(color: k.separator)),
-                ),
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(horizontal: KSpace.s16, vertical: KSpace.s8),
-                  itemCount: samples.length,
-                  separatorBuilder: (_, _) => const SizedBox(width: KSpace.s8),
-                  itemBuilder: (context, i) {
-                    final s = samples[i];
-                    final active = i == safeIndex;
-                    return Pressable(
-                      onTap: _saving
-                          ? null
-                          : () => setState(() {
-                                _index = i;
-                                _loadedSampleId = null;
-                                _syncSampleState(s, resetEditLock: true);
-                              }),
-                      selected: active,
-                      semanticLabel: 'Verified sample ${i + 1}, ${s.fileName}',
-                      borderRadius: KRadius.smAll,
-                      child: Container(
-                        width: 96,
-                        padding: const EdgeInsets.all(KSpace.s4),
-                        decoration: BoxDecoration(
-                          color: k.surface,
-                          borderRadius: KRadius.smAll,
-                          border: Border.all(
-                            color: active ? k.primary : k.separator,
-                            width: active ? 2 : 1,
-                          ),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Expanded(
-                              child: ClipRRect(
-                                borderRadius: BorderRadius.circular(6),
-                                child: Micrograph(specimen: _previewSpecimen(s, i)),
-                              ),
-                            ),
-                            const SizedBox(height: KSpace.s4),
-                            GenusName(
-                              s.verifiedGenus ?? widget.genusName,
-                              style: t.micro.copyWith(color: active ? k.primary : k.text),
-                              maxLines: 1,
-                              textAlign: TextAlign.center,
-                            ),
-                          ],
+              ThumbnailStripNavigator(
+                itemCount: samples.length,
+                activeIndex: safeIndex,
+                itemWidth: 96,
+                stripHeight: 108,
+                onSelect: _saving
+                    ? null
+                    : (i) => setState(() {
+                          _index = i;
+                          _loadedSampleId = null;
+                          _syncSampleState(samples[i], resetEditLock: true);
+                        }),
+                itemBuilder: (context, i, active) {
+                  final s = samples[i];
+                  return Pressable(
+                    onTap: _saving
+                        ? null
+                        : () => setState(() {
+                              _index = i;
+                              _loadedSampleId = null;
+                              _syncSampleState(s, resetEditLock: true);
+                            }),
+                    selected: active,
+                    semanticLabel: 'Verified sample ${i + 1}, ${s.fileName}',
+                    borderRadius: KRadius.smAll,
+                    child: Container(
+                      width: 96,
+                      padding: const EdgeInsets.all(KSpace.s4),
+                      decoration: BoxDecoration(
+                        color: k.surface,
+                        borderRadius: KRadius.smAll,
+                        border: Border.all(
+                          color: active ? k.primary : k.separator,
+                          width: active ? 2 : 1,
                         ),
                       ),
-                    );
-                  },
-                ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(6),
+                              child: Micrograph(specimen: _previewSpecimen(s, i)),
+                            ),
+                          ),
+                          const SizedBox(height: KSpace.s4),
+                          GenusName(
+                            s.verifiedGenus ?? widget.genusName,
+                            style: t.micro.copyWith(color: active ? k.primary : k.text),
+                            maxLines: 1,
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
               ),
             ],
           );

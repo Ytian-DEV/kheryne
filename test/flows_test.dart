@@ -285,6 +285,14 @@ void main() {
     expect(find.text('Pratylenchus'), findsWidgets);
     expect(find.text('Criconema'), findsWidgets);
 
+    // Bottom slider scrubber & prev/next controls navigate beyond visible slides.
+    expect(find.byType(Slider), findsOneWidget);
+    expect(find.text('1 / 2'), findsOneWidget);
+    await tester.tap(find.bySemanticsLabel('Next image'));
+    await settle(tester);
+    expect(find.text('2 / 2'), findsOneWidget);
+    expect(find.text('Slide 2 of 2 · cri_02.jpg'), findsOneWidget);
+
     // Verify bottom strip genus names are italic.
     for (final gn in tester.widgetList<GenusName>(find.byType(GenusName))) {
       final t = tester.widget<Text>(find.descendant(of: find.byWidget(gn), matching: find.byType(Text)).first);
